@@ -12,7 +12,8 @@ import numpy as np
 import torch
 from shapely import Polygon, contains_xy
 from shapely.ops import transform
-from matching import C, ROOT, WORK, Target, pack
+from engine import C
+from matching import ROOT, WORK, Target, pack
 
 # The existing CPU service's pure web dependencies are on the shared volume.
 sys.path.append("/workspace/semantic_backend/cpu_map_runtime/lib/python3.12/site-packages")
@@ -56,7 +57,10 @@ def warm():
     for k in C:
         target=Target(k)
         target.descriptors
-        target.windows
+        if target.mode == "torch":
+            target.windows
+        else:
+            target.packed_backend
         targets[k]=target
         print("GPU ready",k,len(target.centers),flush=True)
 

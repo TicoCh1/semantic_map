@@ -12,6 +12,7 @@ from uuid import uuid4
 from typing import Literal
 
 import numpy as np
+from .tile_compression import TileCompression
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -171,6 +172,7 @@ def create_app(settings=None, experiment_root=None):
             panos.close()
 
     app = FastAPI(title='SemanticMap CPU saved-prompt mode', lifespan=lifespan)
+    app.add_middleware(TileCompression)
     app.add_middleware(CORSMiddleware, allow_origins=['*'], allow_methods=['*'], allow_headers=['*'])
     install_access_logging(app, settings.workspace_root)
     app.include_router(create_cpu_verification_router(verification_settings, lambda: app.state.catalog, panos))

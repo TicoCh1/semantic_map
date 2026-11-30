@@ -5,11 +5,8 @@ import json
 import os
 
 import numpy as np
-import torch
-from engine import C, D, City, VARS, gpu, local, pool
-from compute import groups
-
-ROOT = D.parent / "atlas_150m_release"
+# Keep CPU-only tools able to inspect the atlas without loading release-specific GPU code.
+ROOT = Path(os.getenv("REGION_ATLAS_ROOT", "/workspace/experiments/spatial_semantic_matching_20261127/atlas_150m_release"))
 BUILD = ROOT / "build"
 WORK = Path(__file__).resolve().parent
 FIXED = WORK / os.environ.get("BOUNDARY_FIXED_DIR", "fixed_v3")
@@ -17,6 +14,11 @@ FIXED = WORK / os.environ.get("BOUNDARY_FIXED_DIR", "fixed_v3")
 
 class Target:
     def __init__(self, city):
+        from engine import City, D
+        self.mode = os.getenv("BOUNDARY_MAXSIM", "packed")
+        if self.mode not in {"packed", "packed_rounded", "torch"}:
+            raise ValueError("Unknown BOUNDARY_MAXSIM")
+        self.radius_m = float(json.loads((ROOT / "index.json").read_text())["radius_m"])
         self.name = city
         self.data = City(city)
         self.white = np.load(D / "cache" / f"{city}_white.npy", mmap_mode="r")
@@ -25,20 +27,56 @@ class Target:
 
     @cached_property
     def windows(self):
+        from compute import groups
         return groups(self.data, self.centers)
 
     @cached_property
     def descriptors(self):
+        import torch
+        from engine import D
         features = np.load(D / "cache" / f"{self.name}_full.npy", mmap_mode="r")
-        return torch.as_tensor(features, device="cuda", dtype=torch.bfloat16)
+        return torch.as_tensor(features, device="cuda" if torch.cuda.is_available() else "cpu", dtype=torch.bfloat16)
 
     def source(self, ids):
+        from engine import VARS, gpu, local
         xy = self.data.xy[ids]
         w = self.data.area[ids].astype("f4")
         return local((ids, gpu((xy - xy.mean(0)).astype("f4")), gpu(w / w.sum())), self.white, VARS["base"])
 
+    @cached_property
+    def packed_backend(self):
+        import torch
+        if self.mode == "torch" or not torch.cuda.is_available():
+            return None
+        try:
+            if __package__:
+                from . import packed_maxsim
+            else:
+                import packed_maxsim
+        except ModuleNotFoundError as exc:
+            if exc.name != "triton":
+                raise
+            return None
+        kernel = packed_maxsim.backend()
+        return (kernel, kernel.make_plan(self)) if kernel is not None else None
+
     def score(self, source):
+        if self.packed_backend is not None:
+            kernel, plan = self.packed_backend
+            q, w = source
+            result = kernel.packed_score(self.descriptors, q.contiguous(), w.contiguous(),
+                                         plan, len(self.centers), self.mode == "packed_rounded")
+            if not np.isfinite(result).all():
+                raise ValueError("Nonfinite packed scores")
+            return result
         q, w = source
+        if self.mode != "torch":
+            if __package__:
+                from .packed_maxsim import reference_score
+            else:
+                from packed_maxsim import reference_score
+            return reference_score(self, q, w, rounded=self.mode == "packed_rounded")
+        from engine import pool
         sim = (self.descriptors @ q.T).float()
         out = np.empty(len(self.centers), "f4")
         for order, ids, weights in self.windows:
@@ -52,6 +90,7 @@ class Target:
 
 
 def pack(path, query, fields, excluded, targets):
+    from engine import C
     background = np.sort(np.concatenate([fields[k][~excluded[k]] for k in C]).astype("f8"))
     mean, sd = float(background.mean()), float(background.std())
     if sd <= 0:
@@ -101,7 +140,7 @@ def circle_outline(city, center, ids):
 def main():
     """Rebuild the named regions and all associated scores without changing the published atlas."""
     from atlas_export import Geography
-    from engine import O
+    from engine import C, O
     import time
     start = time.monotonic()
     anchors = json.loads((WORK / "boundary-anchors.json").read_text())

@@ -15,15 +15,13 @@ fi
 
 BACKEND_DIR="${BACKEND_DIR:-${WORKSPACE_ROOT}/backend}"
 ENV_FILE="${BACKEND_DIR}/.runpod_backend.env"
-if [ "$#" -gt 1 ]; then
-  echo "Usage: bash $0 [city_id,city_id,...]" >&2
-  exit 2
-fi
+source "${BACKEND_DIR}/search_flags.sh"
+parse_search_flags "$@"
 CALLER_PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-}"
 CALLER_UVICORN_LOG_PATH="${UVICORN_LOG_PATH:-}"
 CALLER_EXECUTION_LOG_ROOT="${EXECUTION_LOG_ROOT:-}"
 CALLER_EXECUTION_LOG_FSYNC="${EXECUTION_LOG_FSYNC:-}"
-CALLER_BACKEND_CITIES="${1:-${BACKEND_CITIES:-}}"
+CALLER_BACKEND_CITIES="${city_selection:-${BACKEND_CITIES:-}}"
 CALLER_CITY_DATASET_MAP="${CITY_DATASET_MAP:-}"
 CALLER_CITY_CATALOG_JSON="${CITY_CATALOG_JSON:-}"
 CALLER_BACKFILL_HISTORICAL_QUERIES="${BACKFILL_HISTORICAL_QUERIES:-}"
@@ -37,6 +35,9 @@ if [ -f "${BACKEND_DIR}/native_q90_defaults.sh" ]; then
   source "${BACKEND_DIR}/native_q90_defaults.sh"
 fi
 
+for pair in "${search_flags[@]}"; do export "$pair"; done
+export DATA_ROOT="${SEMANTIC_MAP_EMBEDDING_ROOT:-${WORKSPACE_ROOT}/reruns/pano512_8B_curated_saber128_b0_lines_20261124/embedding}"
+export SCORING_VERSION="saber128-b0-lines"
 if [ -n "${CALLER_PUBLIC_BASE_URL}" ]; then
   export PUBLIC_BASE_URL="${CALLER_PUBLIC_BASE_URL}"
 fi
@@ -62,7 +63,7 @@ if [ -n "${CALLER_BACKFILL_HISTORICAL_QUERIES}" ]; then
   export BACKFILL_HISTORICAL_QUERIES="${CALLER_BACKFILL_HISTORICAL_QUERIES}"
 fi
 
-QWEN_REPO_DIR="${QWEN_REPO_DIR:-/tmp/Qwen3-VL-Embedding}"
+QWEN_REPO_DIR="${QWEN_REPO_DIR:-${WORKSPACE_ROOT}/Qwen3-VL-Embedding}"
 PORT="${PORT:-8000}"
 HOST="${HOST:-0.0.0.0}"
 LOG_ROOT="${LOG_ROOT:-${WORKSPACE_ROOT}/semantic_backend/logs}"
@@ -202,7 +203,8 @@ for DATASET_ID in "${DATASET_ID_LIST[@]}"; do
   if [ -z "${DATASET_ID}" ]; then
     continue
   fi
-  if [ ! -d "${DATA_ROOT}/${DATASET_ID}" ]; then
+  SOURCE_DATASET_ID="${DATASET_ID%_512_8_45_8B}_512_8_45_SABER128B0"
+  if [[ ! -d "${DATA_ROOT}/${DATASET_ID}" && ! ( "${DATASET_ID}" == *_512_8_45_8B && -d "${DATA_ROOT}/${SOURCE_DATASET_ID}" ) ]]; then
     echo "ERROR: dataset directory not found: ${DATA_ROOT}/${DATASET_ID}" >&2
     exit 1
   fi

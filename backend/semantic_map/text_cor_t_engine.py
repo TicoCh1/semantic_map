@@ -40,11 +40,9 @@ class TextCorTScoringEngine(SemanticScoringEngine):
     """
     Extracted T_text_cor_T scoring path.
 
-    Math matches the notebook:
-    raw score = mean selected-view cosine(text_emb, view_emb)
-    credibility = cached value, or clip(4 - max(filter_zscore), 0, 1)
-    score = raw score * credibility
-    zscore = (score - global_mean(score)) / global_std(score)
+    Full-view text uses the configured aggregation. Reference images pair like-oriented
+    views. Credibility weights multiply raw scores before normalization. Published
+    curated tiles and their calibration cohorts share one display scale per city.
     """
 
     def __init__(self, settings: BackendSettings) -> None:
@@ -59,7 +57,7 @@ class TextCorTScoringEngine(SemanticScoringEngine):
         self._record_indexes: dict[str, dict[str, tuple[int, ...]]] = {}
         self._shards: dict[str, tuple[ShardInfo, ...]] = {}
         self._embedding_arrays: dict[Path, object] = {}
-        self._embedding_tensors: dict[Path, object] = {}
+        self._online_index = None
         self._credibility: dict[str, object] = {}
         self._embedder = None
         self._gpu_lock = threading.RLock()
@@ -396,19 +394,43 @@ class TextCorTScoringEngine(SemanticScoringEngine):
         raw_scores = np.empty((total_records, len(normalized_prompts)), dtype=np.float32)
         add_timing(timings, "raw_score_allocate", time.perf_counter() - stage_start)
 
-        self._fill_raw_scores(
-            combined_shards,
-            text_emb,
-            raw_scores,
-            timings=timings,
-            copy_key="prompt_embedding_copy",
-            compute_key="prompt_cosine",
-        )
+        full_views = not self.settings.selected_views or sorted(self.settings.selected_views) == list(range(8))
+        curated_search = full_views and all(shard.dim == 4096 for shard in combined_shards)
+        if curated_search:
+            index = self._cuda_index()
+            if index is None:
+                from .search_index import reference_scores
+                if self.settings.pinned_fp16_top_k:
+                    raise ValueError("Pinned FP16 reranking requires CUDA and Triton")
+                raw_scores, zscores = reference_scores(combined_shards, text_emb.float().cpu().numpy(),
+                                                       credibility, self.settings)
+            else:
+                import torch
+                weights = torch.as_tensor(credibility, device="cuda", dtype=torch.float32).contiguous()
+                zscores = np.empty_like(raw_scores)
+                for i, query in enumerate(text_emb):
+                    raw_scores[:, i], zscores[:, i] = index.score(query.float().contiguous(), combined_shards, weights)
+        else:
+            self._fill_raw_scores(
+                combined_shards,
+                text_emb,
+                raw_scores,
+                timings=timings,
+                copy_key="prompt_embedding_copy",
+                compute_key="prompt_cosine",
+            )
 
-        stage_start = time.perf_counter()
-        raw_scores *= credibility[:, None]
-        means, stds = finalize_mean_std(raw_scores)
-        zscores = (raw_scores - means[None, :]) / stds[None, :]
+            stage_start = time.perf_counter()
+            raw_scores *= credibility[:, None]
+            means, stds = finalize_mean_std(raw_scores)
+            zscores = (raw_scores - means[None, :]) / stds[None, :]
+        # The independent scan uses pooled moments. Published live tiles and F2 sampling
+        # use the same city-relative display field as the frozen production catalog.
+        if curated_search and len(dataset_slices) > 1:
+            for start, end in dataset_slices.values():
+                city_scores = raw_scores[start:end]
+                means, stds = finalize_mean_std(city_scores)
+                zscores[start:end] = (city_scores - means) / stds
         add_timing(timings, "score_adjustment_zscore", time.perf_counter() - stage_start)
 
         stage_start = time.perf_counter()
@@ -503,56 +525,31 @@ class TextCorTScoringEngine(SemanticScoringEngine):
         self._embedding_arrays[emb_path] = emb
         return emb
 
-    def _preload_embedding_tensors(self, shards: tuple[ShardInfo, ...]) -> None:
-        if self.settings.embedding_device != "cuda":
-            return
-        for shard in shards:
-            self._embedding_tensor(shard.emb_path)
-
-    def _embedding_tensor(self, emb_path: Path):
-        cached = self._embedding_tensors.get(emb_path)
-        if cached is not None:
-            return cached
-
-        import numpy as np
-        import torch
-
+    def _cuda_index(self):
         if self.settings.embedding_device != "cuda":
             return None
+        import torch
         if not torch.cuda.is_available():
-            raise RuntimeError("EMBEDDING_DEVICE=cuda requires CUDA, but torch.cuda.is_available() is false.")
+            return None
+        if self._online_index is None:
+            try:
+                import triton
+                from .cuda_index import CudaIndex
+            except ModuleNotFoundError as exc:
+                if exc.name == "triton":
+                    return None
+                raise
+            self._online_index = CudaIndex(self.settings)
+        return self._online_index
 
-        emb = self._embedding_array(emb_path)
-        dtype = getattr(emb, "dtype", None)
-        shape = tuple(int(dim) for dim in getattr(emb, "shape", ()))
-        estimated_bytes = int(np.prod(shape, dtype=np.int64)) * np.dtype(dtype).itemsize if shape and dtype is not None else 0
-        free_bytes, total_bytes = torch.cuda.mem_get_info()
-        safety_bytes = 2 * 1024**3
-        if estimated_bytes and free_bytes < estimated_bytes + safety_bytes:
-            raise RuntimeError(
-                "CUDA VRAM OOM while preloading embedding dataset: "
-                f"shard={emb_path.name}, shape={shape}, dtype={dtype}, "
-                f"need~{format_gib(estimated_bytes)} plus {format_gib(safety_bytes)} safety, "
-                f"free={format_gib(free_bytes)}, total={format_gib(total_bytes)}. "
-                "This failure is caused by EMBEDDING_DEVICE=cuda loading the full embedding shard into VRAM. "
-                "Use a larger GPU, reduce SELECTED_VIEWS/data size, or set EMBEDDING_DEVICE=cpu_mmap."
-            )
-
-        try:
-            tensor = torch.from_numpy(np.asarray(emb)).to(device="cuda", non_blocking=False)
-            tensor = tensor.contiguous()
-        except Exception as exc:
-            if is_cuda_oom(exc):
-                raise RuntimeError(
-                    "CUDA VRAM OOM while preloading embedding dataset: "
-                    f"shard={emb_path.name}, shape={shape}, dtype={dtype}, "
-                    f"estimated={format_gib(estimated_bytes)}, free_before={format_gib(free_bytes)}. "
-                    "This failure is caused by EMBEDDING_DEVICE=cuda loading the full embedding shard into VRAM. "
-                    "Use a larger GPU, reduce SELECTED_VIEWS/data size, or set EMBEDDING_DEVICE=cpu_mmap."
-                ) from exc
-            raise
-        self._embedding_tensors[emb_path] = tensor
-        return tensor
+    def _preload_embedding_tensors(self, shards):
+        if self.settings.selected_views and sorted(self.settings.selected_views) != list(range(8)):
+            return
+        index = self._cuda_index()
+        if index is not None:
+            for shard in shards:
+                if shard.dim == 4096:
+                    index.block(shard)
 
     def _get_embedder(self):
         if self._embedder is not None:
@@ -561,16 +558,14 @@ class TextCorTScoringEngine(SemanticScoringEngine):
                 self._embedder.model.to('cuda')
             return self._embedder
 
-        from src.models.qwen3_vl_embedding import Qwen3VLEmbedder
-
-        import torch
-        self._embedder = Qwen3VLEmbedder(model_name_or_path=str(self.settings.model_dir), torch_dtype=torch.bfloat16)
+        from .embedding_runtime import load_curated_embedder
+        self._embedder = load_curated_embedder(self.settings.model_dir, self.settings.workspace_root)
         return self._embedder
 
     def offload_for_reranking(self):
         """Called under the shared GPU lock before visual reranking on small GPUs."""
         import torch
-        self._embedding_tensors.clear()
+        self._online_index = None
         if self._embedder is not None:
             self._embedder.model.to('cpu')
         torch.cuda.empty_cache()
@@ -600,25 +595,16 @@ class TextCorTScoringEngine(SemanticScoringEngine):
         import numpy as np
 
         for shard in shards:
-            emb_tensor = self._embedding_tensor(shard.emb_path) if self.settings.embedding_device == "cuda" else None
-            emb = None if emb_tensor is not None else self._embedding_array(shard.emb_path)
-            for local_start in range(0, shard.count, self.settings.scoring_chunk_size):
-                local_end = min(shard.count, local_start + self.settings.scoring_chunk_size)
-                global_start = shard.start + local_start
-                global_end = shard.start + local_end
+            emb = self._embedding_array(shard.emb_path)
+            size = min(self.settings.scoring_chunk_size, 512)
+            for lo in range(0, shard.count, size):
                 stage_start = time.perf_counter()
-                if emb_tensor is not None:
-                    views = emb_tensor[local_start:local_end]
-                    if timings is not None:
-                        add_timing(timings, copy_key, time.perf_counter() - stage_start)
-                    stage_start = time.perf_counter()
-                    target[global_start:global_end] = compute_scores_from_tensor(views, text_emb, self.settings.selected_views)
-                else:
-                    views_np = np.array(emb[local_start:local_end], copy=True)
-                    if timings is not None:
-                        add_timing(timings, copy_key, time.perf_counter() - stage_start)
-                    stage_start = time.perf_counter()
-                    target[global_start:global_end] = compute_scores(views_np, text_emb, self.settings.selected_views)
+                views = np.array(emb[lo:lo + size], copy=True)
+                if timings is not None:
+                    add_timing(timings, copy_key, time.perf_counter() - stage_start)
+                stage_start = time.perf_counter()
+                start = shard.start + lo
+                target[start:start + len(views)] = compute_scores(views, text_emb, self.settings.selected_views)
                 if timings is not None:
                     add_timing(timings, compute_key, time.perf_counter() - stage_start)
 
@@ -634,25 +620,16 @@ class TextCorTScoringEngine(SemanticScoringEngine):
         import numpy as np
 
         for shard in shards:
-            emb_tensor = self._embedding_tensor(shard.emb_path) if self.settings.embedding_device == "cuda" else None
-            emb = None if emb_tensor is not None else self._embedding_array(shard.emb_path)
-            for local_start in range(0, shard.count, self.settings.scoring_chunk_size):
-                local_end = min(shard.count, local_start + self.settings.scoring_chunk_size)
-                global_start = shard.start + local_start
-                global_end = shard.start + local_end
+            emb = self._embedding_array(shard.emb_path)
+            size = min(self.settings.scoring_chunk_size, 512)
+            for lo in range(0, shard.count, size):
                 stage_start = time.perf_counter()
-                if emb_tensor is not None:
-                    views = emb_tensor[local_start:local_end]
-                    if timings is not None:
-                        add_timing(timings, copy_key, time.perf_counter() - stage_start)
-                    stage_start = time.perf_counter()
-                    target[global_start:global_end] = compute_reference_scores_from_tensor(views, query_emb, self.settings.selected_views)
-                else:
-                    views_np = np.array(emb[local_start:local_end], copy=True)
-                    if timings is not None:
-                        add_timing(timings, copy_key, time.perf_counter() - stage_start)
-                    stage_start = time.perf_counter()
-                    target[global_start:global_end] = compute_reference_scores(views_np, query_emb, self.settings.selected_views)
+                views = np.array(emb[lo:lo + size], copy=True)
+                if timings is not None:
+                    add_timing(timings, copy_key, time.perf_counter() - stage_start)
+                stage_start = time.perf_counter()
+                start = shard.start + lo
+                target[start:start + len(views)] = compute_reference_scores(views, query_emb, self.settings.selected_views)
                 if timings is not None:
                     add_timing(timings, compute_key, time.perf_counter() - stage_start)
 
@@ -667,15 +644,9 @@ class TextCorTScoringEngine(SemanticScoringEngine):
         for shard in self._dataset_shards(dataset_id):
             if shard.start <= row_index < shard.end:
                 local_index = row_index - shard.start
-                if self.settings.embedding_device == "cuda":
-                    emb_tensor = self._embedding_tensor(shard.emb_path)
-                    if emb_tensor is None:
-                        raise RuntimeError("CUDA embedding tensor is unavailable.")
-                    query = emb_tensor[local_index].detach()
-                else:
-                    emb = self._embedding_array(shard.emb_path)
-                    device = "cuda" if torch.cuda.is_available() else "cpu"
-                    query = torch.from_numpy(np.array(emb[local_index], copy=True)).to(device=device, non_blocking=True).detach()
+                emb = self._embedding_array(shard.emb_path)
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                query = torch.from_numpy(np.array(emb[local_index], copy=True)).to(device)
                 if query.dtype not in (torch.float16, torch.float32, torch.bfloat16):
                     query = query.to(torch.float32)
                 return (query.float() / query.float().norm(dim=1, keepdim=True).clamp_min(1e-12)).detach()
@@ -756,6 +727,39 @@ class TextCorTScoringEngine(SemanticScoringEngine):
             metadata.setdefault("date", record.date)
         return metadata
 
+    def _release_credibility(self, dataset_id, shards):
+        """Bind weights to the raw embedding row order before applying an immutable catalog."""
+        import numpy as np
+        city = next((c for c in ("london", "new_york", "shanghai", "rome")
+                     if dataset_id.startswith(c + "_")), None)
+        if city is None or not all(shard.emb_path.parent.name.endswith("_SABER128B0") for shard in shards):
+            return None
+        root = self.settings.workspace_root / "semantic_backend/city-releases/curated-saber128-b0-lines-20261124"
+        source = root / "catalog-generations/catalog500-20261124-v1" / f"{city}_embedding_comparison_20260917"
+        with np.load(source / "alignment.npz", allow_pickle=False) as alignment:
+            refs = alignment["refs"]
+        raw = np.concatenate([np.load(shard.ref_path, mmap_mode="r")[:, :4] for shard in shards])
+        weights = np.load(source / "credibility.npy", allow_pickle=False)
+        if weights.shape != (len(refs),) or not np.isfinite(weights).all() or np.any((weights < 0) | (weights > 1)):
+            raise ValueError(f"Invalid frozen credibility for {city}")
+        if not np.array_equal(raw, refs[:, :4]):
+            # A different order is permitted only if every identity maps one to one.
+            positions = {tuple(ref[:4]): i for i, ref in enumerate(refs)}
+            if len(positions) != len(refs) or len(raw) != len(refs):
+                raise ValueError(f"Ambiguous credibility alignment for {city}")
+            try:
+                order = [positions[tuple(ref)] for ref in raw]
+            except KeyError as exc:
+                raise ValueError(f"Unknown frozen row for {city}") from exc
+            if len(set(order)) != len(order):
+                raise ValueError(f"Duplicate raw identity for {city}")
+            weights = weights[order]
+        return weights.astype(np.float32, copy=False)
+
+    def excluded_calibration_rows(self, dataset_id):
+        native = self._dataset_shards(dataset_id)
+        return self._load_or_compute_credibility(dataset_id, native) == 0
+
     def _load_or_compute_credibility(
         self,
         dataset_id: str,
@@ -773,6 +777,10 @@ class TextCorTScoringEngine(SemanticScoringEngine):
             return cached
 
         stage_start = time.perf_counter()
+        frozen = self._release_credibility(dataset_id, shards)
+        if frozen is not None:
+            self._credibility[dataset_id] = frozen
+            return frozen
         cred_dir = self._credibility_dir(dataset_id)
         cred_paths = [cred_path_from_emb_path(cred_dir, shard.emb_path) for shard in shards]
         if timings is not None:
@@ -814,6 +822,11 @@ class TextCorTScoringEngine(SemanticScoringEngine):
             return cached
 
         stage_start = time.perf_counter()
+        if all(shard.emb_path.parent.name.endswith("_SABER128B0") for shard in shards):
+            ids = dict.fromkeys(shard.dataset_id for shard in shards)
+            weights = [self._load_or_compute_credibility(key, self._dataset_shards(key)) for key in ids]
+            self._credibility[cache_key] = np.concatenate(weights)
+            return self._credibility[cache_key]
         cred_dir = self._combined_credibility_dir(dataset_group_id)
         cred_paths = [self._combined_cred_path(cred_dir, shard) for shard in shards]
         if timings is not None:
@@ -954,16 +967,6 @@ def add_timing(timings: dict[str, float], key: str, elapsed: float) -> None:
 
 def rounded_timings(timings: dict[str, float]) -> dict[str, float]:
     return {key: round(value, 3) for key, value in timings.items()}
-
-
-def format_gib(byte_count: int) -> str:
-    return f"{byte_count / 1024**3:.2f} GiB"
-
-
-def is_cuda_oom(exc: Exception) -> bool:
-    name = type(exc).__name__.lower()
-    message = str(exc).lower()
-    return "outofmemory" in name or ("cuda" in message and "out of memory" in message)
 
 
 def cred_path_from_emb_path(cred_dir: Path, emb_path: Path) -> Path:

@@ -111,7 +111,9 @@ def city_catalog() -> dict[str, dict[str, Any]]:
 def city_ids_for_datasets(dataset_ids: Iterable[str], catalog: Mapping[str, Mapping[str, Any]] | None = None) -> tuple[str, ...]:
     current_catalog = catalog or city_catalog()
     by_dataset = {str(city["dataset_id"]): city_id for city_id, city in current_catalog.items()}
-    return tuple(city_id for dataset_id in dataset_ids if (city_id := by_dataset.get(dataset_id)))
+    for city_id in DEFAULT_CITY_CATALOG:
+        by_dataset.setdefault(city_id + "_512_8_45_8B", city_id)
+    return tuple(dict.fromkeys(city_id for dataset_id in dataset_ids if (city_id := by_dataset.get(dataset_id))))
 
 
 def city_id_for_dataset(dataset_id: str, catalog: Mapping[str, Mapping[str, Any]] | None = None) -> str:
@@ -129,6 +131,9 @@ def active_city_configs(settings: Any) -> list[dict[str, Any]]:
     configs: list[dict[str, Any]] = []
     for city_id in active_ids:
         city = catalog.get(city_id)
+        release_id = city_id + "_512_8_45_8B"
+        if city and city["dataset_id"] not in loaded_dataset_ids and release_id in loaded_dataset_ids:
+            city = {**city, "dataset_id": release_id}
         if not city or city["dataset_id"] not in loaded_dataset_ids:
             continue
         suffix = "".join(char if char.isalnum() else "_" for char in city["dataset_id"].upper())

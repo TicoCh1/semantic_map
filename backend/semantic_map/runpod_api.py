@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .tile_compression import TileCompression
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -11,6 +12,7 @@ from .saved_score_router import create_saved_score_router
 
 app = FastAPI(title="Semantic Tile Service", version="0.1.0")
 
+app.add_middleware(TileCompression)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

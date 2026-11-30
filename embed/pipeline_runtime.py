@@ -313,6 +313,7 @@ class NativeProjector:
         if len(self.yaws) != 8:
             raise ValueError('Native panorama projection requires eight declared yaw angles')
         import torch
+        self._staging = []
         self.torch, self.device, self.out_size = torch, device, out_size
         self.precision = precision
         self.stats = None
@@ -328,6 +329,29 @@ class NativeProjector:
         rotated = torch.einsum("hwj,kij->khwi", rays, torch.tensor(rotations,device=device))
         self.u = (torch.atan2(rotated[...,0], rotated[...,2])/(2*math.pi)+.5)
         self.v = .5-torch.asin(rotated[...,1].clamp(-1,1))/math.pi
+
+    def _upload_group(self, items, indices):
+        torch = self.torch
+        width, height = items[indices[0]].image.size
+        shape = (len(indices), 3, height, width)
+        pinned = str(self.device).startswith("cuda")
+        staging = None
+        if pinned and len(self._staging) == 2:
+            previous, done = self._staging.pop(0)
+            done.synchronize()
+            if tuple(previous.shape) == shape:
+                staging = previous
+        if staging is None:
+            staging = torch.empty(shape, dtype=torch.uint8, pin_memory=pinned)
+        for row, index in enumerate(indices):
+            image = np.array(items[index].image, dtype=np.uint8, copy=True, order="C")
+            staging[row].copy_(torch.from_numpy(image).permute(2, 0, 1))
+        pixels = staging.to(device=self.device, non_blocking=pinned)
+        if pinned:
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(self.device))
+            self._staging.append((staging, event))
+        return pixels.float().div_(255.)
 
     def project_tensor(self, items):
         """Legacy upload/stack/grid_sample path, adapted only for native sizes.
@@ -345,19 +369,10 @@ class NativeProjector:
             groups.setdefault(item.image.size,[]).append(index)
         with torch.inference_mode():
             for indices in groups.values():
-                batch_panos = []
-                for i in indices:
-                    upload_started = time.perf_counter()
-                    array = np.array(items[i].image, dtype=np.uint8, copy=True, order="C")
-                    tensor_cpu = torch.from_numpy(array).permute(2, 0, 1).contiguous()
-                    if str(self.device).startswith("cuda"):
-                        tensor_cpu = tensor_cpu.pin_memory()
-                    batch_panos.append(tensor_cpu.to(self.device, non_blocking=True).float().div_(255.0))
-                    if self.stats:self.stats.add(pil_to_cuda=time.perf_counter()-upload_started)
-                stack_started=time.perf_counter()
-                pixels = torch.stack(batch_panos, dim=0)
-                if self.stats:self.stats.add(stack_panos=time.perf_counter()-stack_started)
-                del batch_panos
+                upload_started = time.perf_counter()
+                pixels = self._upload_group(items, indices)
+                if self.stats:
+                    self.stats.add(pil_to_cuda=time.perf_counter()-upload_started)
                 h, w = pixels.shape[-2:]
                 event=self.gpu_timer.start('reproject_gpu') if self.gpu_timer else None
                 padded = torch.cat((pixels[..., -1:], pixels, pixels[..., :1]), dim=-1)

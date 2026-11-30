@@ -33,6 +33,15 @@ def _parse_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _optional_flag(name):
+    value = os.getenv(name)
+    if value is None:
+        return None
+    if value.lower() not in {"0", "1", "true", "false", "yes", "no", "on", "off"}:
+        raise ValueError(f"Invalid boolean for {name}")
+    return _parse_bool(value)
+
+
 @dataclass(frozen=True)
 class BackendSettings:
     workspace_root: Path
@@ -101,6 +110,28 @@ class BackendSettings:
     demo_alert_job_stage_timeout_seconds: int
     demo_alert_pano_warmup_timeout_seconds: int
     demo_alert_min_disk_free_gb: float
+    resident_cities: str = "all"
+    index_precision: str = "int4_g128"
+    view_agg: str = "max"
+    pinned_fp16_top_k: int = 0
+    keep_models_resident: bool | None = None
+    reranker_buckets: int = 64
+    reranker_variant: str = "linear_shared"
+
+    def __post_init__(self):
+        cities = self.resident_cities.split(",")
+        if self.resident_cities not in {"all", "none"} and (
+            len(cities) != len(set(cities)) or set(cities) - {"london", "shanghai", "rome", "new_york"}
+        ):
+            raise ValueError("Invalid SEMANTIC_MAP_RESIDENT_CITIES")
+        if self.index_precision not in {"int4_g128", "fp16", "fp32"}:
+            raise ValueError("Invalid SEMANTIC_MAP_INDEX_PRECISION")
+        if self.view_agg not in {"max", "top2", "mean"} or self.pinned_fp16_top_k < 0:
+            raise ValueError("Invalid view aggregation or negative pinned rerank count")
+        if self.pinned_fp16_top_k and self.index_precision != "int4_g128":
+            raise ValueError("Pinned FP16 reranking requires an INT4 index")
+        if self.reranker_buckets not in {64, 128} or self.reranker_variant not in {"linear_shared", "fused_all"}:
+            raise ValueError("Invalid F2 bucket count or variant")
 
 
 def _default_workspace_root() -> Path:
@@ -144,14 +175,25 @@ def _default_public_base_url() -> str | None:
 def get_backend_settings() -> BackendSettings:
     workspace_root = _default_workspace_root()
     log_root = _path_env("LOG_ROOT", workspace_root / "semantic_backend" / "logs")
-    default_dataset_id = os.getenv("DEFAULT_DATASET_ID", "london_224_8_45")
-    default_dataset_ids = _parse_str_list(os.getenv("DEFAULT_DATASET_IDS", "london_224_8_45,shanghai_224_8_45_2B")) or (default_dataset_id,)
+    cpu_catalog = os.getenv("SEMANTICMAP_MODE") == "cpu"
+    default_ids = ("london_224_8_45,shanghai_224_8_45_2B" if cpu_catalog else
+                   ",".join(city + "_512_8_45_8B" for city in ("london","new_york","rome","shanghai")))
+    default_dataset_id = os.getenv("DEFAULT_DATASET_ID", default_ids.split(",")[0])
+    default_dataset_ids = _parse_str_list(os.getenv("DEFAULT_DATASET_IDS", default_ids)) or (default_dataset_id,)
     active_city_ids = _parse_str_list(os.getenv("BACKEND_CITIES", "")) or city_ids_for_datasets(default_dataset_ids)
     return BackendSettings(
         workspace_root=workspace_root,
-        qwen_repo_dir=_path_env("QWEN_REPO_DIR", Path("/tmp/Qwen3-VL-Embedding")),
-        model_dir=_path_env("MODEL_DIR", workspace_root / "models" / "Qwen3-VL-Embedding-2B"),
-        data_root=_path_env("DATA_ROOT", workspace_root / "embedding"),
+        resident_cities=os.getenv("SEMANTIC_MAP_RESIDENT_CITIES", "all").lower().replace(" ", ""),
+        index_precision=os.getenv("SEMANTIC_MAP_INDEX_PRECISION", "int4_g128"),
+        view_agg=os.getenv("SEMANTIC_MAP_VIEW_AGG", "max"),
+        pinned_fp16_top_k=int(os.getenv("SEMANTIC_MAP_PINNED_FP16_TOP_K", "0")),
+        keep_models_resident=_optional_flag("SEMANTIC_MAP_KEEP_MODELS_RESIDENT"),
+        reranker_buckets=int(os.getenv("SEMANTIC_MAP_RERANKER_BUCKETS", "64")),
+        reranker_variant=os.getenv("SEMANTIC_MAP_RERANKER_VARIANT", "linear_shared"),
+        qwen_repo_dir=_path_env("QWEN_REPO_DIR", workspace_root / "Qwen3-VL-Embedding"),
+        model_dir=_path_env("MODEL_DIR", workspace_root / "models" / "Qwen3-VL-Embedding-8B"),
+        data_root=_path_env("DATA_ROOT", workspace_root / ("embedding" if cpu_catalog else
+                            "reruns/pano512_8B_curated_saber128_b0_lines_20261124/embedding")),
         result_root=_path_env("RESULT_ROOT", workspace_root / "semantic_backend" / "results"),
         log_root=log_root,
         execution_log_root=_path_env(
@@ -172,11 +214,16 @@ def get_backend_settings() -> BackendSettings:
         backend_token=os.getenv("SEMANTIC_BACKEND_TOKEN"),
         default_dataset_id=default_dataset_id,
         default_dataset_ids=default_dataset_ids,
-        default_dataset_group_id=os.getenv("DEFAULT_DATASET_GROUP_ID", "london_shanghai" if len(default_dataset_ids) > 1 else ""),
+        default_dataset_group_id=os.getenv("DEFAULT_DATASET_GROUP_ID", "london_shanghai" if cpu_catalog and len(default_dataset_ids) > 1 else ""),
         active_city_ids=active_city_ids,
         backfill_historical_queries=_parse_bool(os.getenv("BACKFILL_HISTORICAL_QUERIES"), default=True),
-        model_version=os.getenv("MODEL_VERSION", "qwen3-vl-embedding-2b"),
-        scoring_version=os.getenv("SCORING_VERSION", "text-cor-t-qwen-cred-v1"),
+        model_version=os.getenv("MODEL_VERSION", "qwen3-vl-embedding-2b" if os.getenv("SEMANTICMAP_MODE") == "cpu"
+                                else "SemanticMap-EmbeddingLoRA-8B-saber128-b0-lines"),
+        scoring_version=(os.getenv("SCORING_VERSION", "text-cor-t-qwen-cred-v1")
+            if os.getenv("SEMANTICMAP_MODE") == "cpu" else
+            "-".join([os.getenv("SCORING_VERSION", "saber128-b0-lines"), os.getenv("SEMANTIC_MAP_INDEX_PRECISION", "int4_g128"),
+                      os.getenv("SEMANTIC_MAP_VIEW_AGG", "max"), "k" + os.getenv("SEMANTIC_MAP_PINNED_FP16_TOP_K", "0"),
+                      "views" + os.getenv("SELECTED_VIEWS", "0,1,2,3,4,5,6,7")])),
         tile_index_version=os.getenv("TILE_INDEX_VERSION", "xyz-z13-area-v1"),
         tile_zooms=_parse_int_list(os.getenv("TILE_ZOOMS", "10,11,12,13")),
         text_instruction=os.getenv("TEXT_INSTRUCTION", "Find images matching this description."),

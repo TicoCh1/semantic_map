@@ -24,6 +24,8 @@ def shard_index_from_name(path: Path) -> int:
 
 def locate_dataset(dataset_id: str, settings: BackendSettings) -> DatasetLayout:
     dataset_dir = settings.data_root / dataset_id
+    if not dataset_dir.is_dir() and dataset_id.endswith("_512_8_45_8B"):
+        dataset_dir = settings.data_root / (dataset_id[:-2] + "SABER128B0")
     embedding_paths = tuple(
         sorted(
             (

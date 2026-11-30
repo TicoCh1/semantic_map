@@ -33,6 +33,7 @@ def arguments(argv=None):
     parser.add_argument("--catalog", default=str(Path(__file__).with_name("dataset_catalog_runpod.json")))
     parser.add_argument("--output-root", default="/workspace/reruns/public_datasets_512_qwen8b")
     parser.add_argument("--repo-dir", default="/workspace/Qwen3-VL-Embedding")
+    parser.add_argument("--curated-8b", action="store_true", help="Use the 216-target release or SEMANTIC_MAP_PREMERGED_DIR")
     parser.add_argument("--model-dir", default="/workspace/models/Qwen3-VL-Embedding-8B")
     parser.add_argument("--cache-root", default="/workspace/dataset_embedding_cache")
     parser.add_argument("--inventory-only", action="store_true")
@@ -323,6 +324,12 @@ def run_inference(args, output, inventory, summary, cache):
     if any(index < 0 or index >= summary['records'] for index in committed):
         raise RuntimeError('Committed source index is outside inventory')
     manifest = configuration(args, summary, cache.source_files)
+    if args.curated_8b:
+        manifest["embedding_release"] = "curated-saber128-b0-lines-20261124"
+        merged = os.getenv("SEMANTIC_MAP_PREMERGED_DIR")
+        if merged:
+            from dataset_run_state import file_metadata
+            manifest["premerged_files"] = [file_metadata(p) for p in sorted(Path(merged).iterdir()) if p.is_file()]
     manifest_path = output / 'run_manifest.json'
     if manifest_path.exists():
         if json.loads(manifest_path.read_text()) != manifest:
@@ -336,8 +343,15 @@ def run_inference(args, output, inventory, summary, cache):
     from src.models.qwen3_vl_embedding import Qwen3VLEmbedder
     if args.precision == 'bf16' and not torch.cuda.is_bf16_supported():
         raise RuntimeError('GPU does not support bf16; use --precision fp16 with a new output root')
-    model = Qwen3VLEmbedder(model_name_or_path=str(Path(args.model_dir).resolve()),
-                           dtype=getattr(torch, 'bfloat16' if args.precision == 'bf16' else 'float16'))
+    if args.curated_8b:
+        if args.precision != "bf16":
+            raise ValueError("The curated 8B release uses BF16")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+        from semantic_map.embedding_runtime import load_curated_embedder
+        model = load_curated_embedder(args.model_dir, Path(os.getenv("WORKSPACE_ROOT", "/workspace")))
+    else:
+        model = Qwen3VLEmbedder(model_name_or_path=str(Path(args.model_dir).resolve()),
+                               dtype=getattr(torch, 'bfloat16' if args.precision == 'bf16' else 'float16'))
     engine = create_engine(model, args)
     if not manifest_path.exists():
         atomic_json(manifest_path, manifest)

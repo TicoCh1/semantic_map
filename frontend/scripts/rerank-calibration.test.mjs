@@ -8,7 +8,8 @@ const source = readFileSync(new URL('../src/state/localProject.ts', import.meta.
 const start = source.indexOf('async function remoteRerankRange(');
 const end = source.indexOf('export async function resumeRemoteScoringJobs', start);
 assert.ok(start >= 0 && end > start);
-const code = ts.transpileModule(source.slice(start, end), {
+const owner = source.slice(source.indexOf('function ownsPoll('), source.indexOf('}', source.indexOf('function ownsPoll(')) + 1);
+const code = ts.transpileModule(owner + '\n' + source.slice(start, end), {
   compilerOptions: { target: ts.ScriptTarget.ES2022 }
 }).outputText;
 const paintSource = readFileSync(new URL('../src/state/mapStyle.ts', import.meta.url), 'utf8');
@@ -24,7 +25,7 @@ function fixture({ enabled = true, direct = true, mode = 'gpu', queued = false,
   const calls = [];
   const layer = { id: 'layer', style: { score_min: -1, score_max: 3, opacity: .75, colors: ['blue', 'red'] } };
   const context = vm.createContext({
-    performance, ACTIVE_REMOTE_POLLS: new Set(),
+    performance, ACTIVE_REMOTE_POLLS: new Map(), loadRemoteBackendConfigSync: () => ({mode}),
     resolveRemoteUrl: (_, path) => path,
     remoteAuthHeaders: () => ({}),
     fetchRemoteWithTimeout: async (path, options) => {
@@ -112,7 +113,7 @@ test('Malformed statistics are omitted without losing valid colour bounds', asyn
 test('A queued calibration is polled before applying the returned z-score bounds', async () => {
   const f = fixture({ queued: true });
   await f.run();
-  assert.equal(f.calls[2].path, '/api/scoring/calibration/jobs/calibration');
+  assert.equal(f.calls[2].path, '/api/scoring/calibration/jobs/calibration?display_only=true');
   assert.equal(f.layer.style.score_min, 1.21);
   assert.equal(f.layer.style.score_max, 5.21);
 });
@@ -189,7 +190,7 @@ test('Cached retrieval layers stay resumable until range calibration finishes', 
   const layer = { id:'cached', prompt:'bridge', status:'ready' };
   let polled = false;
   const context = vm.createContext({
-    cityConfigsForRemoteBackend: () => [{id:'london'}],
+    ACTIVE_REMOTE_POLLS: new Map(), cityConfigsForRemoteBackend: () => [{id:'london'}],
     updateLayerSync: (_, patch) => Object.assign(layer, patch),
     priorityTilesLabel: () => '', emitRemoteInfoLog() {}, emitRemoteJobLog() {},
     submitRemoteScoringJob: async () => ({job_id:'ready',status:'ready',query_type:'text'}),
@@ -419,4 +420,24 @@ test('only a listed retired default is migrated and its token is never forwarded
   override='https://previous-cpu.example';
   assert.equal(context.loadRemoteBackendConfigSync().baseUrl,'https://current.example');
   assert.equal(context.loadRemoteBackendConfigSync().token,'');
+});
+
+test('draft tiles are ready while calibration is pending and stale replies cannot recolour them', async () => {
+  for (const direct of [true, false]) {
+    const f = fixture({ direct, queued: true });
+    let release;
+    const waiting = new Promise(resolve => { release = resolve; });
+    f.context.delay = () => waiting;
+    const polling = f.run();
+    await new Promise(setImmediate);
+    assert.equal(f.layer.status, 'ready');
+    assert.equal(f.layer.style.score_min, -1);
+    const source = f.layer.source_path;
+    f.context.ACTIVE_REMOTE_POLLS.clear();
+    release();
+    await polling;
+    assert.equal(f.layer.style.score_min, -1);
+    assert.equal(f.layer.source_path, source);
+    assert.equal(f.calls.length, 2);
+  }
 });

@@ -194,7 +194,8 @@ def fit_threshold(samples, buckets):
 class CalibrationRequest(BaseModel):
     results: list[dict] = Field(min_length=1, max_length=16)
     force: bool = False
-    sampling: Literal['half_sigma', 'uniform_zscore_64'] = 'uniform_zscore_64'
+    sampling: Literal['half_sigma', 'uniform_zscore_64', 'uniform_zscore_128'] = Field(
+        default_factory=lambda: 'uniform_zscore_' + os.getenv("SEMANTIC_MAP_RERANKER_BUCKETS","64"))
 
 
 class CalibrationColorRange(BaseModel):
@@ -236,6 +237,9 @@ class RerankCalibrationService:
         self.image_reader = None
         self.cuda_pipeline = None
         self.keep_resident = os.getenv('RERANKER_KEEP_RESIDENT', 'false').lower() in ('1', 'true', 'yes')
+        self.f2_client = None
+        self.use_f2 = os.getenv("RERANKER_INPUT_PIPELINE", "cuda") != "legacy"
+        self.dual_resident = False
         self.resident_cuda = False
         self.model_load_count = 0
         self.model_restore_count = 0
@@ -253,26 +257,58 @@ class RerankCalibrationService:
             except ImportError:
                 self.reason = 'CUDA inference runtime is unavailable; reranker is not started.'
         if self.enabled:
+            dual = getattr(settings, "keep_models_resident", False)
+            self.dual_resident = (torch.cuda.get_device_properties(0).total_memory >= 31 * 2**30
+                                  if dual is None else dual)
+            if self.dual_resident:
+                self.keep_resident = True
             self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rerank-calibration')
 
     def capabilities(self):
-        return dict(enabled=self.enabled, reason=self.reason, version=VERSION,
+        variant = getattr(self.settings, "reranker_variant", "linear_shared")
+        return dict(enabled=self.enabled, reason=self.reason, version="f2-ab-ba-no-x0-v1-" + variant if self.use_f2 else VERSION,
                     input_format='perspective_views', views_per_candidate=8, projection_profile=PROFILE,
-                    input_pipeline=input_pipeline(), batch_size=max(1,int(os.getenv('RERANKER_BATCH_SIZE','4'))),
+                    input_pipeline='f2-gpu-pixels' if self.use_f2 else input_pipeline(), batch_size=self.batch_size,
                     keep_resident=self.keep_resident, resident_cuda=self.resident_cuda,
                     model_load_count=self.model_load_count, model_restore_count=self.model_restore_count,
                     embedding_handoff_count=self.embedding_handoff_count,
-                    model=os.getenv('RERANKER_MODEL_DIR', '/workspace/models/Qwen3-VL-Reranker-2B'))
+                    model=str(self.settings.workspace_root / "models/SemanticMap-Reranker-0.8B") if self.use_f2
+                    else os.getenv("RERANKER_MODEL_DIR", "/workspace/models/Qwen3-VL-Reranker-2B"))
+
+    @property
+    def batch_size(self):
+        return max(1, int(os.getenv("RERANKER_BATCH_SIZE", "2" if self.dual_resident else "16")))
 
     def close(self):
         if self.pool:
             self.pool.shutdown(wait=True)
         with self.gpu_lock:
-            self.offload_for_embedding()
+            if self.f2_client is not None:
+                self.f2_client.close()
+                self.f2_client = None
+                self.resident_cuda = False
+            else:
+                self.offload_for_embedding()
         if self.cuda_pipeline:
             self.cuda_pipeline.close()
         if self.image_reader:
             self.image_reader.close()
+
+    def _load_f2(self):
+        if self.f2_client is None:
+            from .f2_client import F2Client
+            self.f2_client = F2Client(self.settings, self.batch_size)
+            self.model_load_count += 1
+        elif not self.resident_cuda:
+            self.f2_client.move_to("cuda")
+            self.model_restore_count += 1
+        self.resident_cuda = True
+        return self.f2_client
+
+    def warm_resident_models(self):
+        if self.enabled and self.dual_resident and self.use_f2:
+            with self.gpu_lock:
+                self._load_f2()
 
     def _image_reader(self):
         if self.image_reader is None:
@@ -283,21 +319,24 @@ class RerankCalibrationService:
                 cache_mib=max(0,int(os.getenv('RERANKER_RGB_CACHE_MIB','256'))))
         return self.image_reader
 
-    def submit(self, refs, force=False, sampling='uniform_zscore_64'):
+    def submit(self, refs, force=False, sampling=None):
         if not self.enabled:
             return dict(status='disabled', reason=self.reason, color_range=None)
-        if sampling not in ('half_sigma', 'uniform_zscore_64'):
+        if sampling is None:
+            sampling = f"uniform_zscore_{getattr(self.settings, 'reranker_buckets', 64)}"
+        if sampling not in ('half_sigma', 'uniform_zscore_64', 'uniform_zscore_128'):
             raise ValueError('Unknown calibration sampling method.')
         sources = sorted((self.resolve(ref) for ref in refs),
                          key=lambda source: json.dumps(source['identity'], sort_keys=True))
         if len({s['prompt'] for s in sources}) != 1:
             raise ValueError('Calibration results must belong to the same text query.')
-        signature = dict(version=VERSION, results=sorted([s['identity'] for s in sources], key=lambda x: json.dumps(x, sort_keys=True)),
+        signature = dict(version=self.capabilities()['version'], results=sorted([s['identity'] for s in sources], key=lambda x: json.dumps(x, sort_keys=True)),
                          model=self.capabilities()['model'], projection=PROFILE, instruction=INSTRUCTION,
                          max_pixels=int(os.getenv('RERANKER_MAX_PIXELS', '262144')))
-        signature.update(input_pipeline=input_pipeline(),batch_size=max(1,int(os.getenv('RERANKER_BATCH_SIZE','4'))))
-        if sampling == 'uniform_zscore_64':
-            signature['sampling'] = dict(method='uniform_zscore', count=64, bucket_width=0.5,
+        signature.update(input_pipeline=self.capabilities()['input_pipeline'], batch_size=self.batch_size)
+        if sampling.startswith('uniform_zscore_'):
+            count = int(sampling.rsplit("_",1)[-1])
+            signature['sampling'] = dict(method='uniform_zscore', count=count, bucket_width=0.5,
                 range='finite_minmax', selection='nearest_unique_greedy_v1')
         key = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(signature, sort_keys=True)).hex
         with self.lock:
@@ -341,6 +380,11 @@ class RerankCalibrationService:
         """Invoked under the shared lock before embedding can allocate CUDA memory."""
         if not self.resident_cuda:
             return
+        if getattr(self, "f2_client", None) is not None:
+            self.f2_client.move_to("cpu")
+            self.resident_cuda = False
+            self.embedding_handoff_count += 1
+            return
         import torch
         if self.cuda_pipeline is not None:
             self.cuda_pipeline.release_cuda()
@@ -352,6 +396,11 @@ class RerankCalibrationService:
 
     def _finish_inference(self, succeeded):
         if self.keep_resident and succeeded:
+            return
+        if not succeeded and getattr(self, "f2_client", None) is not None:
+            self.f2_client.close()
+            self.f2_client = None
+            self.resident_cuda = False
             return
         self.offload_for_embedding()
 
@@ -421,6 +470,13 @@ class RerankCalibrationService:
             with self.lock:
                 self.jobs[key].update(status='running', stage='sampling')
             zscores = np.concatenate([s['zscores'] for s in sources])
+            if self.use_f2:
+                # Zero credibility makes the weighted raw score exactly zero.
+                zscores = zscores.copy()
+                for start, source in zip(np.cumsum([0] + [len(s['scores']) for s in sources]), sources):
+                    scores = np.asarray(source['scores'])
+                    mask = np.asarray(source.get('excluded_x0', np.zeros(len(scores), dtype=bool)))
+                    zscores[start:start + len(scores)][mask] = np.nan
             strategy = signature.get('sampling')
             samples, buckets = (sample_uniform_zscore(zscores, strategy['count'], strategy['bucket_width'])
                 if strategy and strategy['method'] == 'uniform_zscore'
@@ -463,21 +519,33 @@ class RerankCalibrationService:
                 succeeded = False
                 try:
                     stage_started = time.perf_counter()
-                    model = self._load_model() if samples else None
-                    timings['reranker_load_or_restore_seconds'] = time.perf_counter() - stage_started
-                    stage_started = time.perf_counter()
-                    pairs = [model.format_mm_instruction(query_text=sources[0]['prompt'],
-                        doc_image=[str(p) for p in paths] if not isinstance(paths,dict)
-                            else [f'perspective-{i}.png' for i in range(8)],
-                        instruction=INSTRUCTION) for paths in images]
-                    timings['pair_format_seconds'] = time.perf_counter() - stage_started
-                    stage_started = time.perf_counter()
-                    def prepared_progress(count):
+                    if self.use_f2 and samples:
+                        client = self._load_f2()
+                        reader = self._image_reader()
+                        paths = [reader.locate(image, prefer_views=False).paths[0] for image in images]
+                        pairs = client.score(sources[0]["prompt"], paths)
+                        logits, batches = [], []
+                        for sample, (forward, reverse) in zip(samples, pairs, strict=True):
+                            sample.update(logit_fwd=forward, logit_rev=reverse)
+                            logits.append((forward + reverse) * .5)
                         with self.lock:
-                            self.jobs[key]['images_prepared'] = count
-                    logits, batches = self._batch_logits(pairs,
-                        image_sources=images if input_pipeline() != 'legacy-cpu-images-v1' else None,
-                        on_batch=prepared_progress) if pairs else ([], [])
+                            self.jobs[key]["images_prepared"] = len(paths)
+                    else:
+                        model = self._load_model() if samples else None
+                        timings['reranker_load_or_restore_seconds'] = time.perf_counter() - stage_started
+                        stage_started = time.perf_counter()
+                        pairs = [model.format_mm_instruction(query_text=sources[0]['prompt'],
+                            doc_image=[str(p) for p in paths] if not isinstance(paths,dict)
+                                else [f'perspective-{i}.png' for i in range(8)],
+                            instruction=INSTRUCTION) for paths in images]
+                        timings['pair_format_seconds'] = time.perf_counter() - stage_started
+                        stage_started = time.perf_counter()
+                        def prepared_progress(count):
+                            with self.lock:
+                                self.jobs[key]['images_prepared'] = count
+                        logits, batches = self._batch_logits(pairs,
+                            image_sources=images if input_pipeline() != 'legacy-cpu-images-v1' else None,
+                            on_batch=prepared_progress) if pairs else ([], [])
                     timings['inference_wall_seconds'] = time.perf_counter() - stage_started
                     succeeded = True
                 finally:
@@ -495,6 +563,9 @@ class RerankCalibrationService:
             payload = dict(signature=signature, prompt=sources[0]['prompt'], samples=samples, buckets=buckets,
                            batches=batches, elapsed_seconds=round(time.perf_counter() - started, 3),
                            correlations=correlation_summary(samples), **fit_threshold(samples, buckets))
+            if self.use_f2 and not payload.get("has_zero_crossing"):
+                payload["color_range"] = None
+                payload["reason"] = "No observed logit zero crossing; keep the provisional range."
             timings['fit_and_pack_seconds'] = time.perf_counter() - stage_started
             payload['stage_timings'] = {name:round(value, 4) for name, value in timings.items()}
             payload['model_residency'] = dict(keep_resident=self.keep_resident, resident_cuda=self.resident_cuda,
@@ -512,6 +583,14 @@ class RerankCalibrationService:
                 self.jobs[key] = dict(job_id=key, status='failed', color_range=None, error=f'{type(exc).__name__}: {exc}')
 
 
+def calibration_summary(result):
+    """Keep the current UI's agreement and centre fields on the polling path."""
+    if not result or result.get("calibration") is None:
+        return result
+    audit = result["calibration"]
+    return dict(result, calibration={key:audit[key] for key in ("center_method", "correlations", "reason") if key in audit})
+
+
 def calibration_router(service):
     router = APIRouter()
     protected = [Depends(require_backend_token)]
@@ -524,16 +603,18 @@ def calibration_router(service):
                  response_model=CalibrationJobResponse, response_model_exclude_unset=True)
     def submit(payload: CalibrationRequest):
         try:
-            return service.submit(payload.results, force=payload.force, sampling=payload.sampling)
+            return calibration_summary(service.submit(payload.results, force=payload.force, sampling=payload.sampling))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
     @router.get('/api/scoring/calibration/jobs/{key}', dependencies=protected,
                 response_model=CalibrationJobResponse, response_model_exclude_unset=True)
-    def job(key: str):
+    def job(key: str, display_only: bool = False, detail: bool = False):
         result = service.get(key)
         if not result:
             raise HTTPException(404, 'Calibration job not found')
-        return result
+        if display_only:
+            return {name: result[name] for name in ("status", "color_range", "error", "reason") if name in result}
+        return result if detail else calibration_summary(result)
 
     return router

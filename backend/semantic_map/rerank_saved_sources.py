@@ -36,7 +36,14 @@ class SavedRerankSources:
             for column, entry in enumerate(prompts):
                 if entry['index'] != column:
                     raise ValueError('Saved query columns are not contiguous')
-            self.datasets[city['dataset_id']] = dict(records=records, scores=scores,
+            credibility_path = directory / "credibility.npy"
+            excluded = None
+            if credibility_path.exists():
+                weights = np.load(credibility_path, mmap_mode="r", allow_pickle=False)
+                if weights.shape != (len(records),):
+                    raise ValueError("Saved credibility does not match panorama identities")
+                excluded = weights == 0
+            self.datasets[city['dataset_id']] = dict(records=records, scores=scores, excluded=excluded,
                 prompts=prompts, revision=revision)
 
     def resolve(self, ref):
@@ -65,7 +72,8 @@ class SavedRerankSources:
             scores, zscores = self.cache[key]
         return dict(identity=dict(dataset_id=dataset, prompt_id=prompt_id, result_revision=revision),
             prompt=normalize_prompt(data['prompts'][column]['prompt']),
-            records=data['records'], scores=scores, zscores=zscores)
+            records=data['records'], scores=scores, zscores=zscores,
+            **({'excluded_x0':data['excluded']} if data['excluded'] is not None else {}))
 
     def references(self):
         for dataset, data in self.datasets.items():

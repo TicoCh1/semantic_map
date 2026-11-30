@@ -87,8 +87,11 @@ def resolve_calibration_result(ref):
     records = engine.get_dataset_records(dataset)
     if len(arrays[0]) != len(records) or len(arrays[1]) != len(records):
         raise HTTPException(409, 'Result identities do not match the score arrays.')
-    return dict(identity=dict(dataset_id=dataset, prompt_id=prompt_id, result_revision=revision),
-                prompt=manifest.prompt, scores=arrays[0], zscores=arrays[1], records=records)
+    source = dict(identity=dict(dataset_id=dataset, prompt_id=prompt_id, result_revision=revision),
+                  prompt=manifest.prompt, scores=arrays[0], zscores=arrays[1], records=records)
+    if hasattr(engine, "excluded_calibration_rows"):
+        source["excluded_x0"] = engine.excluded_calibration_rows(dataset)
+    return source
 
 calibration_service = RerankCalibrationService(settings, pano_registry, resolve_calibration_result,
     gpu_lock=getattr(engine, '_gpu_lock', None), before_inference=getattr(engine, 'offload_for_reranking', None))
@@ -127,8 +130,11 @@ async def start_prompt_batch_service() -> None:
     if demo_alert_manager.enabled and not demo_alert_manager.email_configured:
         print(f"Demo alert monitor is enabled, but {demo_alert_manager.alert_channel} email settings are incomplete.", flush=True)
     try:
+        if settings.warmup_on_startup:
+            await asyncio.to_thread(calibration_service.warm_resident_models)
         await prompt_batch_service.start()
     except Exception as exc:
+        await asyncio.to_thread(calibration_service.close)
         await record_backend_alert(
             severity="critical",
             code="backend_startup_failed",

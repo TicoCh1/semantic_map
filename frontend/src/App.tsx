@@ -1,3 +1,4 @@
+import { releaseSemanticPolls } from "./state/localProject";
 import { SemanticGlassProvider } from "./styles/SemanticGlassProvider";
 import { WorkspaceSelect, type Workspace } from "./components/WorkspaceSelect";
 import { TsneWorkspace } from "./tsne/TsneWorkspace";
@@ -169,6 +170,7 @@ function WorkspaceRouter() {
 }
 
 function PromptWorkspace({ onWorkspaceChange }: { onWorkspaceChange: (workspace: Workspace) => void }) {
+  useEffect(() => releaseSemanticPolls, []);
   const [data, setData] = useState<AppStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);

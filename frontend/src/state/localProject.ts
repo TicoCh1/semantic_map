@@ -54,7 +54,17 @@ const EXHIBIT_SCORE_MAX = 3;
 const REFERENCE_ZSCORE_MIN = 2;
 const REFERENCE_ZSCORE_MAX = 6;
 export const REMOTE_LOG_EVENT = "semantic-map-remote-log";
-const ACTIVE_REMOTE_POLLS = new Set<string>();
+const ACTIVE_REMOTE_POLLS = new Map<string, symbol>();
+
+export function releaseSemanticPolls() {
+  ACTIVE_REMOTE_POLLS.clear();
+}
+
+function ownsPoll(layerId: string, ticket: symbol, config: RemoteBackendConfig) {
+  return ACTIVE_REMOTE_POLLS.get(layerId) === ticket
+    && loadRemoteBackendConfigSync().baseUrl === config.baseUrl
+    && loadStateSync().layers.some(layer => layer.id === layerId);
+}
 const LAST_REMOTE_LOG_KEYS = new Map<string, string>();
 let remoteTileCacheDbPromise: Promise<IDBDatabase | null> | null = null;
 let remoteTileCacheWritesSincePrune = 0;
@@ -1370,6 +1380,7 @@ async function submitRemoteScoringForLayer(
   if (isReferenceLayer && !referencePano) {
     throw new Error("Reference pano layer is missing reference metadata.");
   }
+  ACTIVE_REMOTE_POLLS.delete(layer.id);
   const submittingSourcePaths = Object.fromEntries(
     cityConfigsForRemoteBackend(config).map((city) => [city.id, `remote://pending/${layer.id}`])
   ) as Partial<Record<CityId, string>>;
@@ -1851,8 +1862,8 @@ export async function loadPanoImage(
   };
 }
 
-async function remoteRerankRange(config: RemoteBackendConfig, layerId: string, job: ScoringJob): Promise<RerankColorRange | undefined> {
-  if (job.query_type === "pano_reference" || !job.results?.length) return;
+async function remoteRerankRange(config: RemoteBackendConfig, layerId: string, job: ScoringJob, current: () => boolean): Promise<RerankColorRange | undefined> {
+  if (!current() || job.query_type === "pano_reference" || !job.results?.length) return;
   try {
     if (job.rerank_calibration) return acceptRerankCalibration(layerId, job, job.rerank_calibration);
     if (Object.keys(job.rerank_calibration_by_dataset ?? {}).length) {
@@ -1867,24 +1878,29 @@ async function remoteRerankRange(config: RemoteBackendConfig, layerId: string, j
     const capabilityResponse = await fetchRemoteWithTimeout(resolveRemoteUrl(config, "/api/scoring/calibration/capabilities"), {
       headers: remoteAuthHeaders(config)
     });
+    if (!current()) return;
     if (capabilityResponse.status === 404) {
       updateLayerSync(layerId, { rerank_calibration_status: "unavailable" });
       return;
     }
     if (!capabilityResponse.ok) throw new Error(`Reranker availability check failed (${capabilityResponse.status})`);
     const capability = await capabilityResponse.json() as { enabled: boolean; reason?: string };
+    if (!current()) return;
     if (!capability.enabled) {
       updateLayerSync(layerId, { rerank_calibration_status: "unavailable" });
       return;
     }
-    emitRemoteJobLog(layerId, { ...job, status: "scoring", current_stage: "reranking", message: "Calibrating colour range from batched street-view reranking…" });
+    emitRemoteJobLog(layerId, { ...job, status: "scoring", current_stage: "reranking", message: "Calibrating colour range from batched street-view reranking…" }, { mapOverlay: false });
     const response = await fetchRemoteWithTimeout(resolveRemoteUrl(config, "/api/scoring/calibration/jobs"), {
       method: "POST", headers: { ...remoteAuthHeaders(config), "Content-Type": "application/json" },
       body: JSON.stringify({ results: job.results, sampling: "uniform_zscore_64" })
     });
+    if (!current()) return;
     if (!response.ok) throw new Error(`Reranker calibration request failed (${response.status})`);
     let calibration = await response.json() as RerankCalibrationJob;
+    const calibrationId = calibration.job_id;
     for (let attempt = 0; attempt < 600; attempt += 1) {
+      if (!current()) return;
       if (calibration.status === "disabled") {
         updateLayerSync(layerId, { rerank_calibration_status: "unavailable" });
         return;
@@ -1892,21 +1908,23 @@ async function remoteRerankRange(config: RemoteBackendConfig, layerId: string, j
       if (calibration.status === "failed") throw new Error(calibration.error || "Reranker calibration failed");
       if (calibration.status === "ready") {
         if (calibration.color_range) return acceptRerankCalibration(layerId, job, {
-          job_id: calibration.job_id, color_range: calibration.color_range,
+          job_id: calibrationId, color_range: calibration.color_range,
           center_method: calibration.calibration?.center_method, correlations: calibration.calibration?.correlations
         });
         updateLayerSync(layerId, { rerank_calibration_status: "unavailable" });
-        emitRemoteInfoLog(layerId, job.prompt, calibration.calibration?.reason || "No sampled reranker evidence is available; retaining the current colour range.");
+        emitRemoteInfoLog(layerId, job.prompt, calibration.reason || calibration.calibration?.reason || "No sampled reranker evidence is available; retaining the current colour range.");
         return;
       }
-      if (!calibration.job_id) throw new Error("Reranker did not return a calibration job ID");
+      if (!calibrationId) throw new Error("Reranker did not return a calibration job ID");
       await delay(1500);
-      const poll = await fetchRemoteWithTimeout(resolveRemoteUrl(config, `/api/scoring/calibration/jobs/${calibration.job_id}`), { headers: remoteAuthHeaders(config) });
+      if (!current()) return;
+      const poll = await fetchRemoteWithTimeout(resolveRemoteUrl(config, `/api/scoring/calibration/jobs/${calibrationId}?display_only=true`), { headers: remoteAuthHeaders(config) });
       if (!poll.ok) throw new Error(`Reranker polling failed (${poll.status})`);
       calibration = await poll.json() as RerankCalibrationJob;
     }
     throw new Error("Reranker calibration timed out");
   } catch (error) {
+    if (!current()) return;
     updateLayerSync(layerId, { rerank_calibration_status: "failed", rerank_calibration_retry_after: Date.now() + 30_000 });
     emitRemoteInfoLog(layerId, job.prompt, `${error instanceof Error ? error.message : "Reranker calibration failed"}; retaining the current colour range and retrying calibration after reconnection.`);
   }
@@ -1925,6 +1943,7 @@ function acceptRerankCalibration(layerId: string, job: ScoringJob, calibration: 
       && correlations.agreement_percent >= 0 && correlations.agreement_percent <= 100));
   const current = loadStateSync().layers.find(layer => layer.id === layerId);
   updateLayerSync(layerId, {
+    ...(current ? { style: { ...current.style, score_min: range.lower, score_max: range.upper } } : {}),
     rerank_calibration: { job_id: calibration.job_id, color_range: range, center_method: calibration.center_method,
       ...(calibration.scope === "cross_city" ? { scope: calibration.scope } : {}),
       ...(validCorrelations ? { correlations } : {}) },
@@ -1950,64 +1969,40 @@ function manifestCalibration(manifests: RemoteResultManifest[]): RerankLayerCali
 
 async function pollRemoteScoringJob(config: RemoteBackendConfig, layerId: string, initialJob: ScoringJob, showOnMap = true) {
   if (ACTIVE_REMOTE_POLLS.has(layerId)) return;
-  ACTIVE_REMOTE_POLLS.add(layerId);
+  const ticket = Symbol();
+  ACTIVE_REMOTE_POLLS.set(layerId, ticket);
+  const current = () => ownsPoll(layerId, ticket, config);
   try {
     let job = initialJob;
     const pollingStartedAt = performance.now();
     for (let attempt = 0; attempt < 720; attempt += 1) {
+      if (!current()) return;
       emitRemoteJobLog(layerId, job, { mapOverlay: showOnMap });
       if (job.status === "ready") {
-        if (job.results?.length) updateLayerSync(layerId, { remote_result_refs: job.results });
-        let calibratedRange = await remoteRerankRange(config, layerId, job);
-        const currentLayer = loadStateSync().layers.find(layer => layer.id === layerId);
-        let calibratedStyle = calibratedRange && currentLayer ? {
-          ...currentLayer.style, score_min: calibratedRange.lower, score_max: calibratedRange.upper
-        } : undefined;
-        const directSources = sourcePathsFromReadyJob(config, job);
-        if (directSources) {
-          updateLayerSync(layerId, {
-            status: "ready",
-            source_path: directSources.primarySourcePath,
-            source_paths: directSources.sourcePaths,
-            rerank_calibration_by_dataset: job.rerank_calibration_by_dataset,
-            ...(calibratedStyle ? { style: calibratedStyle } : {}),
-            score_property: "zscore",
-            query_type: job.query_type || "text",
-            reference_pano: job.reference_pano || null
-          });
-          emitRemoteJobLog(
-            layerId,
-            { ...job, message: "Revision tile URLs received. Layer is ready." },
-            { mapOverlay: showOnMap }
-          );
-          return;
-        }
-
-        const manifests = await getRemoteResultManifests(config, job);
-        const cachedCalibration = manifestCalibration(manifests);
-        if (!calibratedRange && cachedCalibration) {
-          calibratedRange = acceptRerankCalibration(layerId, job, cachedCalibration);
-          const current = loadStateSync().layers.find(layer => layer.id === layerId);
-          if (current) calibratedStyle = { ...current.style, score_min: calibratedRange.lower, score_max: calibratedRange.upper };
-        }
-        const sourcePaths = sourcePathsFromManifests(config, manifests);
-        const primaryManifest = manifests[0];
-        const primarySourcePath = Object.values(sourcePaths)[0] || (primaryManifest ? resolveRemoteUrl(config, primaryManifest.tile_url_template) : "");
-        if (!primarySourcePath) throw new Error("RunPod job did not return a tile URL");
+        const direct = sourcePathsFromReadyJob(config, job);
+        const manifests = direct ? [] : await getRemoteResultManifests(config, job);
+        if (!current()) return;
+        const sourcePaths = direct?.sourcePaths ?? sourcePathsFromManifests(config, manifests);
+        const primary = manifests[0];
+        const source = direct?.primarySourcePath ?? Object.values(sourcePaths)[0]
+          ?? (primary && resolveRemoteUrl(config, primary.tile_url_template));
+        if (!source) throw new Error("RunPod job did not return a tile URL");
+        const byDataset = job.rerank_calibration_by_dataset ?? Object.fromEntries(
+          manifests.filter(item => item.rerank_calibration).map(item => [item.dataset_id, item.rerank_calibration!])
+        );
         updateLayerSync(layerId, {
-          status: "ready",
-          source_path: primarySourcePath,
-          source_paths: sourcePaths,
-          rerank_calibration_by_dataset: job.rerank_calibration_by_dataset ?? Object.fromEntries(
-            manifests.filter(manifest => !!manifest.rerank_calibration)
-              .map(manifest => [manifest.dataset_id, manifest.rerank_calibration!])
-          ),
-          ...(calibratedStyle ? { style: calibratedStyle } : {}),
-          score_property: primaryManifest?.zscore_property || "zscore",
-          query_type: primaryManifest?.query_type || job.query_type || "text",
-          reference_pano: primaryManifest?.reference_pano || job.reference_pano || null
+          status: "ready", source_path: source, source_paths: sourcePaths,
+          remote_result_refs: job.results, rerank_calibration_by_dataset: byDataset,
+          score_property: primary?.zscore_property || "zscore",
+          query_type: primary?.query_type || job.query_type || "text",
+          reference_pano: primary?.reference_pano || job.reference_pano || null
         });
-        emitRemoteJobLog(layerId, { ...job, message: "Manifest loaded. Layer is ready." }, { mapOverlay: showOnMap });
+        emitRemoteJobLog(layerId, { ...job, message: "Revision tiles ready." }, { mapOverlay: showOnMap });
+        // This background poll owns only the display range after the revision is published.
+        await remoteRerankRange(config, layerId, {
+          ...job, rerank_calibration: job.rerank_calibration ?? manifestCalibration(manifests),
+          rerank_calibration_by_dataset: byDataset
+        }, current);
         return;
       }
 
@@ -2027,11 +2022,12 @@ async function pollRemoteScoringJob(config: RemoteBackendConfig, layerId: string
       job = await getRemoteScoringJob(config, job.job_id);
     }
   } catch (error) {
+    if (!current()) return;
     updateLayerSync(layerId, { status: "failed" });
     emitRemoteInfoLog(layerId, initialJob.prompt, error instanceof Error ? error.message : "RunPod polling failed.", "failed");
     return;
   } finally {
-    ACTIVE_REMOTE_POLLS.delete(layerId);
+    if (ACTIVE_REMOTE_POLLS.get(layerId) === ticket) ACTIVE_REMOTE_POLLS.delete(layerId);
   }
   updateLayerSync(layerId, { status: "failed" });
 }
@@ -2062,7 +2058,9 @@ function immutableLayerResults(config: RemoteBackendConfig, layer: SemanticLayer
 
 async function recoverRemoteTileCalibration(config: RemoteBackendConfig, layer: SemanticLayer): Promise<void> {
   if (ACTIVE_REMOTE_POLLS.has(layer.id)) return;
-  ACTIVE_REMOTE_POLLS.add(layer.id);
+  const ticket = Symbol();
+  ACTIVE_REMOTE_POLLS.set(layer.id, ticket);
+  const current = () => ownsPoll(layer.id, ticket, config);
   try {
     const results = immutableLayerResults(config, layer);
     if (!results.length) return;
@@ -2078,6 +2076,7 @@ async function recoverRemoteTileCalibration(config: RemoteBackendConfig, layer: 
       });
       if (!response.ok) throw new Error(`Saved calibration recovery failed (${response.status})`);
       const saved = acceptedJobFromBatchResponse(await response.json() as ScoringJobBatchResponse);
+      if (!current()) return;
       const identities = (refs: ScoringResultRef[]) => refs.map(ref => JSON.stringify([
         ref.dataset_id, ref.prompt_id, ref.result_revision])).sort().join("|");
       if (saved.status !== "ready" || identities(saved.results ?? []) !== identities(results)) {
@@ -2095,15 +2094,13 @@ async function recoverRemoteTileCalibration(config: RemoteBackendConfig, layer: 
         updateLayerSync(layer.id, { rerank_calibration_retry_after: Date.now() + 60_000 });
       }
     }
-    const range = await remoteRerankRange(config, layer.id, job);
-    const current = loadStateSync().layers.find(candidate => candidate.id === layer.id);
-    if (range && current) updateLayerSync(layer.id, { remote_result_refs: results,
-      style: { ...current.style, score_min: range.lower, score_max: range.upper } });
+    await remoteRerankRange(config, layer.id, job, current);
   } catch (error) {
+    if (!current()) return;
     updateLayerSync(layer.id, { rerank_calibration_status: "failed", rerank_calibration_retry_after: Date.now() + 30_000 });
     emitRemoteInfoLog(layer.id, layer.prompt, error instanceof Error ? error.message : "Colour calibration recovery failed.");
   } finally {
-    ACTIVE_REMOTE_POLLS.delete(layer.id);
+    if (ACTIVE_REMOTE_POLLS.get(layer.id) === ticket) ACTIVE_REMOTE_POLLS.delete(layer.id);
   }
 }
 
