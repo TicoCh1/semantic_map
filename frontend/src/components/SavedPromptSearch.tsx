@@ -16,7 +16,7 @@ export function SavedPromptSearch({ config, disabled, onCreate }: {
     setLoading(true);
     setPrompts([]);
     setError("");
-    fetch(`${config.baseUrl.replace(/\/+$/, "")}/api/scoring/prompts`, {
+    fetch(`${config.baseUrl.replace(/\/+$/, "")}/api/scoring/prompts?include_published=1`, {
       signal: controller.signal,
       headers: config.token ? { Authorization: `Bearer ${config.token}` } : undefined
     }).then(async response => {

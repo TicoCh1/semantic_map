@@ -45,6 +45,42 @@ function ref(d,k) {
   return {dataset_id:d,prompt_id:k,result_revision:REV,embedding:'new',color_range_scope:'cross_city',
     manifest_url:base+'/manifest',tile_url_template:base+'/tiles/{z}/{x}/{y}.geojson'}
 }
+async function published(env) {
+  const obj=await env.APP.get('results/published.json')
+  return obj?obj.json():[]
+}
+function replay(jobs,q) {
+  if (!q||q.force_override) return
+  const ref=q.reference_pano
+  const match=jobs.find(j=>{
+    if ((q.query_type||'text')!==j.query_type) return false
+    if (j.query_type==='text') return normalize(q.prompt||'')===normalize(j.prompt)
+    return ref&&['dataset_id','pano_id','pano_dataset_id','lon','lat','date'].every(k=>
+      String(ref[k]??'')===String(j.reference_pano?.[k]??''))
+  })
+  if (!match) return
+  const ids=q.dataset_ids?.length?q.dataset_ids:q.dataset_id?[q.dataset_id]:match.dataset_ids
+  if (!Array.isArray(ids)||!ids.length) return
+  const results=ids.map(d=>match.results.find(r=>r.dataset_id===d))
+  if (results.some(r=>!r)) return
+  return {...match,dataset_ids:ids,dataset_id:ids[0],results,manifest_url:results[0].manifest_url,
+    tile_url_template:results[0].tile_url_template}
+}
+async function archived(env,d,k,r,tail) {
+  const jobs=await published(env)
+  const item=jobs.find(j=>j.results.some(x=>x.dataset_id===d&&x.prompt_id===k&&x.result_revision===r))
+  if (!item) fail(404,'Unknown revision')
+  const base='results/v1/'+item.job_id+'/'+d+'/'+k+'/revisions/'+r+'/'
+  if (tail==='manifest') return json(await data(env,base+tail))
+  const m=/^tiles\/(\d+)\/(\d+)\/(\d+)\.geojson$/.exec(tail)
+  if (!m) fail(404,'Unknown route')
+  const [z,x,y]=m.slice(1).map(Number)
+  if (![10,11,12,13].includes(z)||x>=2**z||y>=2**z) fail(400,'Invalid tile')
+  const tile=[z,x,y].join('/')
+  if (!(await data(env,base+'tiles.json')).includes(tile))
+    return json({type:'FeatureCollection',features:[],metadata:{dataset_id:d,prompt_id:k,tile,feature_count:0}})
+  return new Response((await object(env,base+tail)).body,{headers:{'content-type':'application/geo+json'}})
+}
 function job(c,q) {
   if (!q || typeof q.prompt!=='string') fail(422,'A prompt is required')
   const name=normalize(q.prompt)
@@ -61,7 +97,8 @@ function job(c,q) {
     manifest_url:results[0].manifest_url,tile_url_template:results[0].tile_url_template,rerank_calibration:c.ranges[k]}
 }
 async function result(env,url,d,k,revision,tail) {
-  if (revision!==REV || (url.searchParams.get('embedding')||'new')!=='new') fail(404,'Unknown revision')
+  if (revision!==REV) return archived(env,d,k,revision,tail)
+  if ((url.searchParams.get('embedding')||'new')!=='new') fail(404,'Unknown revision')
   const c=await data(env,BASE+'catalog')
   const row=c.prompts.find(p=>p.prompt_id===k && p.dataset_ids.includes(d))
   if (!row) fail(404,'Unknown result')
@@ -178,7 +215,29 @@ async function inspect(env,q) {
   return json({count,effective_count:Math.round(10/squares)/10,themes,warning})
 }
 
-async function route(req,env,u) {
+async function circle(req,env,q,ctx) {
+  // Cache only successful, deterministic responses. Include every submitted field
+  // so an invalid request cannot hit a valid response with the same coordinates.
+  const body=JSON.stringify(q)
+  if (!ctx||body.length>256) return inspect(env,q)
+  const key=new Request(new URL('/_circle/'+REV+'/'+encodeURIComponent(body),req.url))
+  const cache=caches.default
+  const hit=await cache.match(key)
+  if (hit) {
+    const response=new Response(hit.body,hit)
+    response.headers.set('X-Map-Cache','HIT')
+    return response
+  }
+  const result=await inspect(env,q)
+  if (result.ok) {
+    result.headers.set('Cache-Control','public,max-age=0,s-maxage=3600')
+    ctx.waitUntil(cache.put(key,result.clone()))
+    result.headers.set('X-Map-Cache','MISS')
+  }
+  return result
+}
+
+async function route(req,env,u,ctx) {
   const p=u.pathname
   if (req.method==='POST') {
     if ((+req.headers.get('content-length')||0)>65536) fail(413,'Payload too large')
@@ -186,15 +245,25 @@ async function route(req,env,u) {
     if (text.length>65536) fail(413,'Payload too large')
     let q
     try { q=JSON.parse(text) } catch { fail(422,'Invalid JSON') }
-    if (p==='/api/region-atlas/precheck') return inspect(env,q)
+    if (p==='/api/region-atlas/precheck') return circle(req,env,q,ctx)
     const c=await data(env,BASE+'catalog')
-    if (p==='/api/scoring/jobs') return json(job(c,q))
+    let history
+    const open=async v=>{
+      try { return job(c,v) }
+      catch(e) {
+        if (e.status!==403) throw e
+        const saved=replay(await (history??=published(env)),v)
+        if (!saved) throw e
+        return saved
+      }
+    }
+    if (p==='/api/scoring/jobs') return json(await open(q))
     if (p==='/api/scoring/jobs/batch') {
       if (!Array.isArray(q?.queries)||q.queries.length>500) fail(422,'Invalid batch')
-      return json({request_id:'cpu-saved',received_at:new Date().toISOString(),queries:q.queries.map((v,index)=>{
-        try { return {index,status:'accepted',job:job(c,v)} }
+      return json({request_id:'cpu-saved',received_at:new Date().toISOString(),queries:await Promise.all(q.queries.map(async (v,index)=>{
+        try { return {index,status:'accepted',job:await open(v)} }
         catch(e) { if (!e.status) throw e; return {index,status:'rejected',error:e.message} }
-      })})
+      }))})
     }
     if (p==='/api/scoring/comparison') fail(404,'Embedding comparison unavailable for this release')
     fail(404,'Unknown route')
@@ -206,7 +275,16 @@ async function route(req,env,u) {
     if (p.endsWith('/prompts')) {
       const q=(u.searchParams.get('q')||'').toLowerCase()
       if (q.length>500) fail(422,'Query too long')
-      return json({prompts:c.prompts.filter(x=>x.prompt.toLowerCase().includes(q))})
+      const prompts=c.prompts.filter(x=>x.prompt.toLowerCase().includes(q))
+      if (u.searchParams.get('include_published')==='1') {
+        const seen=new Set(c.prompts.map(x=>normalize(x.prompt)))
+        for (const j of await published(env)) {
+          if (j.query_type!=='text'||!j.prompt||seen.has(normalize(j.prompt))||!j.prompt.toLowerCase().includes(q)) continue
+          seen.add(normalize(j.prompt))
+          prompts.push({prompt:j.prompt,prompt_id:j.prompt_id,dataset_ids:j.dataset_ids})
+        }
+      }
+      return json({prompts})
     }
     if (p.endsWith('/capabilities')) return json(c.capabilities)
     const ready=!!await env.APP.head(BASE+'verified')
@@ -240,7 +318,7 @@ export default {
       let res=cache?await cache.match(cacheKey):null
       const hit=!!res
       if (!res) {
-        res=await route(req,env,u)
+        res=await route(req,env,u,ctx)
         if (cache&&res.ok) {
           res.headers.set('Cache-Control','public,max-age=300,s-maxage=86400')
           ctx.waitUntil(cache.put(cacheKey,res.clone()))
@@ -248,7 +326,7 @@ export default {
       }
       const h=new Headers(res.headers)
       for (const [k,v] of Object.entries(cors)) h.set(k,v)
-      h.set('X-Map-Cache',hit?'HIT':cache?'MISS':'BYPASS')
+      if (!h.has('X-Map-Cache')) h.set('X-Map-Cache',hit?'HIT':cache?'MISS':'BYPASS')
       const tag=h.get('etag')
       if (tag&&(req.headers.get('if-none-match')||'').split(',').some(x=>x.trim().replace(/^W\//,'')===tag))
         return new Response(null,{status:304,headers:h})
