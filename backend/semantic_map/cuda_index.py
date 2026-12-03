@@ -58,10 +58,16 @@ class CudaIndex:
         path = shard.emb_path
         if path in self.cache:
             return self.cache[path]
-        src = np.load(path, mmap_mode="r")
-        if src.shape != (shard.count, 8, 4096):
-            raise ValueError(f"Expected eight 4096D views in {path}, got {src.shape}")
-        x, scale = quantized_shard(path) if self.quant else (src, None)
+        from . import portable_assets as portable
+        if portable.enabled() and self.quant and not self.settings.pinned_fp16_top_k:
+            x, scale = portable.quantized(path, shard.count)
+        else:
+            if portable.enabled():
+                portable.ensure_exact(path)
+            src = np.load(path, mmap_mode="r")
+            if src.shape != (shard.count, 8, 4096):
+                raise ValueError(f"Expected eight 4096D views in {path}, got {src.shape}")
+            x, scale = quantized_shard(path) if self.quant else (src, None)
         if self.pooled:
             x = pooled_shard(path, self.settings.index_precision)
         residents = self.settings.resident_cities.split(",")

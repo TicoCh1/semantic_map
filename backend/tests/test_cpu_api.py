@@ -1,3 +1,5 @@
+import gc
+import logging
 import json
 import os
 import sqlite3
@@ -38,8 +40,16 @@ class CpuMapTests(unittest.TestCase):
 
     def tearDown(self):
         self.client.__exit__(None,None,None)
+        # Release app cycles, SQLite handles and mapped arrays before Windows removes the fixture.
+        del self.client
         self.env.stop()
         get_backend_settings.cache_clear()
+        gc.collect()
+        path = Path(self.tmp.name) / 'semantic_backend/logs/access.jsonl'
+        logger = logging.getLogger('semantic_map.http_access.' + str(path.resolve()))
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            handler.close()
         self.tmp.cleanup()
 
     def test_existing_prompt_and_tile_preserve_identity_and_score(self):

@@ -94,7 +94,8 @@ class PanoService:
         with self._lock:
             started = time.perf_counter()
             if self._prepared:
-                for archive in self._prepared["archives"]:
+                from . import portable_assets as portable
+                for archive in (() if portable.enabled() else self._prepared["archives"]):
                     st = Path(archive["path"]).stat()
                     if (st.st_size, st.st_mtime_ns) != (archive["size"], archive["mtime_ns"]):
                         raise RuntimeError("Prepared panorama archive changed; rerun CPU preparation")
@@ -152,10 +153,14 @@ class PanoService:
                 return entry, image_path
             image_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = image_path.with_name(f"{image_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-            tar_path = self._tar_path(entry.tar_id)
-            with tar_path.open("rb") as src:
-                src.seek(entry.offset_data)
-                data = src.read(entry.byte_size)
+            from . import portable_assets as portable
+            if portable.enabled():
+                data = portable.panorama(entry)
+            else:
+                tar_path = self._tar_path(entry.tar_id)
+                with tar_path.open("rb") as src:
+                    src.seek(entry.offset_data)
+                    data = src.read(entry.byte_size)
             if len(data) != entry.byte_size:
                 raise RuntimeError(f"Short read for pano {pano_id}: expected {entry.byte_size}, got {len(data)}")
             tmp_path.write_bytes(data)

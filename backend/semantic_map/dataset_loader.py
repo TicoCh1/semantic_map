@@ -37,6 +37,11 @@ def locate_dataset(dataset_id: str, settings: BackendSettings) -> DatasetLayout:
         )
     )
 
+    from . import portable_assets as portable
+    if portable.enabled():
+        embedding_paths = tuple(sorted(
+            (dataset_dir / Path(key).name for key in portable.index()
+             if Path(key).parent.name == dataset_dir.name), key=shard_index_from_name))
     ref_paths = []
     for embedding_path in embedding_paths:
         ref_path = embedding_path.with_name(f"{embedding_path.stem}_ref.npy")

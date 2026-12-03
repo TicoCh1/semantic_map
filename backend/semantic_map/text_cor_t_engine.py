@@ -488,17 +488,19 @@ class TextCorTScoringEngine(SemanticScoringEngine):
         shards = []
         start = 0
         for emb_path, ref_path in zip(layout.embedding_paths, layout.ref_paths):
-            emb = self._embedding_array(emb_path)
+            from . import portable_assets as portable
+            shape = ((portable.spec(emb_path)["rows"], 8, 4096) if portable.enabled()
+                     else self._embedding_array(emb_path).shape)
             ref = np.load(ref_path, mmap_mode="r")
-            if emb.ndim != 3:
-                raise RuntimeError(f"Unexpected emb shape {emb.shape} in {emb_path.name} (expected N,K,D)")
-            if ref.ndim != 2 or ref.shape[0] != emb.shape[0] or ref.shape[1] < 4:
+            if len(shape) != 3:
+                raise RuntimeError(f"Unexpected emb shape {shape} in {emb_path.name} (expected N,K,D)")
+            if ref.ndim != 2 or ref.shape[0] != shape[0] or ref.shape[1] < 4:
                 raise RuntimeError(
                     f"Ref shape mismatch {ref.shape} for {ref_path.name}, "
-                    f"expected ({emb.shape[0]}, at least 4 columns)"
+                    f"expected ({shape[0]}, at least 4 columns)"
                 )
 
-            count = int(emb.shape[0])
+            count = int(shape[0])
             shards.append(
                 ShardInfo(
                     dataset_id=dataset_id,
@@ -507,7 +509,7 @@ class TextCorTScoringEngine(SemanticScoringEngine):
                     start=start,
                     end=start + count,
                     count=count,
-                    dim=int(emb.shape[2]),
+                    dim=int(shape[2]),
                 )
             )
             start += count
@@ -521,6 +523,9 @@ class TextCorTScoringEngine(SemanticScoringEngine):
         cached = self._embedding_arrays.get(emb_path)
         if cached is not None:
             return cached
+        from . import portable_assets as portable
+        if portable.enabled():
+            portable.ensure_exact(emb_path)
         emb = np.load(emb_path, mmap_mode="r")
         self._embedding_arrays[emb_path] = emb
         return emb
@@ -644,9 +649,13 @@ class TextCorTScoringEngine(SemanticScoringEngine):
         for shard in self._dataset_shards(dataset_id):
             if shard.start <= row_index < shard.end:
                 local_index = row_index - shard.start
-                emb = self._embedding_array(shard.emb_path)
+                from . import portable_assets as portable
+                if portable.enabled() and not shard.emb_path.exists():
+                    views = portable.reference(shard.emb_path, local_index)
+                else:
+                    views = self._embedding_array(shard.emb_path)[local_index]
                 device = "cuda" if torch.cuda.is_available() else "cpu"
-                query = torch.from_numpy(np.array(emb[local_index], copy=True)).to(device)
+                query = torch.from_numpy(np.array(views, copy=True)).to(device)
                 if query.dtype not in (torch.float16, torch.float32, torch.bfloat16):
                     query = query.to(torch.float32)
                 return (query.float() / query.float().norm(dim=1, keepdim=True).clamp_min(1e-12)).detach()
