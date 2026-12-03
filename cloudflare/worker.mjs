@@ -298,9 +298,8 @@ async function route(req,env,u,ctx) {
     }
     if (p.endsWith('/capabilities')) return json(c.capabilities)
     const ready=!!await env.APP.head(BASE+'verified')
-    const verification='https://rjkia0dgxlwugo-8000.proxy.runpod.net'
     return json({...c.health,ready,stage:ready?'ready':'shadow',
-      verification_url:verification+'/api/verification',ai_verification_url:verification+'/api/ai-verification'})
+      verification_url:null,ai_verification_url:null,verification_enabled:false})
   }
   let m=/^\/api\/datasets\/([\w-]+)\/panos\/(\d+)(\/image)?$/.exec(p)
   if (m) return pano(env,u,...m.slice(1))

@@ -1,6 +1,6 @@
 # Semantic Map release operations
 
-The public Worker binds only APP. Keep both R2 buckets private. The public API reads the immutable CPU release and the explicitly published GPU index. The verification URLs still point to the existing service. Keep that service running while verification clients depend on it.
+The public Worker binds only APP. Keep both R2 buckets private. The public API reads the immutable CPU release and the explicitly published GPU index. Human and AI verification have been retired by the owner. Their database backups stay private. The map health response advertises neither service.
 
 ## Release checks
 
