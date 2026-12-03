@@ -53,6 +53,8 @@ function replay(jobs,q) {
   if (!q||q.force_override) return
   const ref=q.reference_pano
   const match=jobs.find(j=>{
+    if ((q.query_type||'text')==='text'&&j.query_type==='pano_reference')
+      return normalize(q.prompt||'')===normalize(j.prompt)
     if ((q.query_type||'text')!==j.query_type) return false
     if (j.query_type==='text') return normalize(q.prompt||'')===normalize(j.prompt)
     return ref&&['dataset_id','pano_id','pano_dataset_id','lon','lat','date'].every(k=>
@@ -249,6 +251,11 @@ async function route(req,env,u,ctx) {
     const c=await data(env,BASE+'catalog')
     let history
     const open=async v=>{
+      if (v?.query_type==='pano_reference') {
+        const saved=replay(await (history??=published(env)),v)
+        if (saved) return saved
+        fail(403,'This reference has no published result.')
+      }
       try { return job(c,v) }
       catch(e) {
         if (e.status!==403) throw e
@@ -269,7 +276,10 @@ async function route(req,env,u,ctx) {
     fail(404,'Unknown route')
   }
   if (req.method!=='GET'&&req.method!=='HEAD') fail(405,'Method not allowed')
-  if (p==='/health') return json({ok:!!await env.APP.head(BASE+'complete'),stage:'shadow'})
+  if (p==='/health') {
+    const ready=!!await env.APP.head(BASE+'verified')
+    return json({ok:!!await env.APP.head(BASE+'complete'),ready,stage:ready?'ready':'shadow'})
+  }
   if (['/api/ready','/api/health','/api/capabilities','/api/scoring/prompts'].includes(p)) {
     const c=await data(env,BASE+'catalog')
     if (p.endsWith('/prompts')) {
@@ -279,7 +289,7 @@ async function route(req,env,u,ctx) {
       if (u.searchParams.get('include_published')==='1') {
         const seen=new Set(c.prompts.map(x=>normalize(x.prompt)))
         for (const j of await published(env)) {
-          if (j.query_type!=='text'||!j.prompt||seen.has(normalize(j.prompt))||!j.prompt.toLowerCase().includes(q)) continue
+          if (!j.prompt||seen.has(normalize(j.prompt))||!j.prompt.toLowerCase().includes(q)) continue
           seen.add(normalize(j.prompt))
           prompts.push({prompt:j.prompt,prompt_id:j.prompt_id,dataset_ids:j.dataset_ids})
         }
@@ -288,7 +298,9 @@ async function route(req,env,u,ctx) {
     }
     if (p.endsWith('/capabilities')) return json(c.capabilities)
     const ready=!!await env.APP.head(BASE+'verified')
-    return json({...c.health,ready,stage:ready?'ready':'shadow'})
+    const verification='https://rjkia0dgxlwugo-8000.proxy.runpod.net'
+    return json({...c.health,ready,stage:ready?'ready':'shadow',
+      verification_url:verification+'/api/verification',ai_verification_url:verification+'/api/ai-verification'})
   }
   let m=/^\/api\/datasets\/([\w-]+)\/panos\/(\d+)(\/image)?$/.exec(p)
   if (m) return pano(env,u,...m.slice(1))
@@ -313,7 +325,8 @@ export default {
     if (req.method==='OPTIONS') return new Response(null,{status:204,headers:cors})
     try {
       const cacheable=req.method==='GET'&&/^\/api\/(datasets\/|region-atlas\/|scoring\/results\/)/.test(u.pathname)
-      const cache=cacheable?caches.default:null
+      const catalogue=u.pathname==='/api/scoring/prompts'&&!u.search
+      const cache=cacheable||(req.method==='GET'&&catalogue)?caches.default:null
       const cacheKey=new Request(u.href)
       let res=cache?await cache.match(cacheKey):null
       const hit=!!res

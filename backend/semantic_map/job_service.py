@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+from pathlib import Path
 import time
 import traceback
 from collections import defaultdict
@@ -1476,6 +1478,15 @@ class PromptBatchService:
 
     def _write_job_file(self, job: ScoringJobResponse) -> None:
         payload = job.model_dump()
+        outbox = os.getenv("SEMANTIC_MAP_RESULT_OUTBOX")
+        if outbox and job.status == "ready" and job.results:
+            if not job.job_id.replace("_", "").replace("-", "").isalnum():
+                raise ValueError("Invalid result outbox identifier")
+            folder = Path(outbox)
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            temporary = folder / (uuid4().hex + ".tmp")
+            temporary.write_text(job.model_dump_json(), encoding="utf-8")
+            temporary.replace(folder / (job.job_id + ".json"))
         result_refs = job.results or [
             ScoringResultRef(
                 dataset_id=job.dataset_id,

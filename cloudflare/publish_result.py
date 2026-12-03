@@ -26,6 +26,13 @@ def publish(job,calibration,public):
     assert job['status']=='ready' and job['results']
     jid=segment(job['job_id'])
     prefix='results/v1/'+jid+'/'
+    if calibration:
+        if calibration.get('status','ready')!='ready' or not calibration.get('color_range'):
+            raise ValueError('Expected completed calibration with a colour range')
+        put(prefix+'calibration.json',calibration)
+        details=calibration.get('calibration') or calibration
+        calibration=dict(job_id=calibration['job_id'],color_range=calibration['color_range'],
+                         center_method=details.get('center_method'),correlations=details.get('correlations'))
     refs=[]
     for item in job['results']:
         d,k,r=[segment(item[f]) for f in ('dataset_id','prompt_id','result_revision')]
