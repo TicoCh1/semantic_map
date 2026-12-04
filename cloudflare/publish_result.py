@@ -59,7 +59,8 @@ def publish(job,calibration,public):
         if not tiles: raise ValueError('Empty tile index')
         def upload(tile):
             suffix='tiles/'+tile+'.geojson'
-            with urlopen('http://127.0.0.1:8000'+base+suffix,timeout=90) as response:
+            port=int(os.environ.get('SEMANTIC_MAP_LOCAL_PORT','8000'))
+            with urlopen(f'http://127.0.0.1:{port}'+base+suffix,timeout=90) as response:
                 payload=response.read()
             obj=json.loads(payload)
             assert obj['metadata']['tile']==tile and obj['metadata']['dataset_id']==d

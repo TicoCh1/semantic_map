@@ -22,7 +22,7 @@ import { panoPointKey } from "../state/panoDatasets";
 import { colorRangeForLayer } from "../state/mapStyle";
 import { exhibitConfig } from "../state/exhibitConfig";
 import type { TutorialPage } from "../state/tutorialContent";
-import { atlasResource, boundaryLive, boundaryPreview, cities, loadGeography, loadQuery, names, ramp, stops, type Atlas, type City, type Index, type Query } from "./data";
+import { archivedBoundary, atlasResource, boundaryLive, boundaryPreview, cities, loadGeography, loadQuery, names, ramp, stops, type Atlas, type City, type Index, type Query } from "./data";
 import { BoundarySearch, type Boundary } from "./BoundarySearch";
 import { defaultRange, restoreWorkspace, saveWorkspace } from "./workspace";
 import type { Workspace } from "../components/WorkspaceSelect";
@@ -123,7 +123,7 @@ export function RegionHeatmaps({ initialBasemap, initialDark, onWorkspaceChange 
       if (controller.signal.aborted) return;
       const linked = new URLSearchParams(location.search).get("query");
       const initial = index.queries.find(q => q.id === linked) ?? index.queries[0];
-      const restored = boundaryPreview || boundaryLive ? {layers:[createLayer(initial)],selectedId:initial.id,showSelf:true}
+      const restored = boundaryPreview || boundaryLive || archivedBoundary ? {layers:[createLayer(initial)],selectedId:initial.id,showSelf:true}
         : restoreWorkspace(index.queries, linked, createLayer);
       const data: Record<string, Scores> = {};
       const errors: string[] = [];
@@ -134,7 +134,7 @@ export function RegionHeatmaps({ initialBasemap, initialDark, onWorkspaceChange 
       const [geography] = await Promise.all([loadGeography(index, controller.signal), Promise.all(loadScores)]);
       if (controller.signal.aborted) return;
       setScores(data); setLayers(restored.layers); setSelected(restored.selectedId); setShowSelf(restored.showSelf); setAtlas({index, geography});
-      if (boundaryLive) {
+      if (boundaryLive || archivedBoundary) {
         lastFixed.current = initial.id;
         setFocus(initial);
       }
@@ -151,7 +151,7 @@ export function RegionHeatmaps({ initialBasemap, initialDark, onWorkspaceChange 
   }, []);
   useEffect(() => {
     if (!atlas) return;
-    if (!boundaryPreview && !boundaryLive) saveWorkspace(layers, selectedId, showSelf);
+    if (!boundaryPreview && !boundaryLive && !archivedBoundary) saveWorkspace(layers, selectedId, showSelf);
     const url = new URL(location.href);
     if (selectedId) url.searchParams.set("query", selectedId); else url.searchParams.delete("query");
     history.replaceState(null, "", url);
@@ -187,7 +187,7 @@ export function RegionHeatmaps({ initialBasemap, initialDark, onWorkspaceChange 
     if (offlineHandled.current) return;
     offlineHandled.current=true;
     setPolygon(null);setClassSamples([]);setResetDraft(i=>i+1);
-    if (query?.category === "live") {
+    if (query?.category === "live" && query.id !== archivedBoundary) {
       const fixed=atlas.index.queries.find(q=>q.id===lastFixed.current) ?? atlas.index.queries[0];
       void choose(fixed.id).catch(reason=>setError(String(reason)));
     }

@@ -1,6 +1,7 @@
 """Serve immutable saved retrieval cohorts alongside the GPU query service."""
 from __future__ import annotations
 
+import os
 import threading
 from dataclasses import replace
 
@@ -26,6 +27,9 @@ def create_saved_score_router(settings, catalog_factory=None):
 
     def catalog():
         nonlocal instance
+        if os.getenv("SEMANTIC_MAP_PORTABLE_ROOT") and catalog_factory is None and not (settings.workspace_root / "semantic_backend/experiments").is_dir():
+            # The browser treats 404 as a cache miss and submits a live GPU job.
+            raise HTTPException(404, "The portable GPU has no local saved catalogue")
         with catalog_lock:
             if instance is None:
                 instance = factory()

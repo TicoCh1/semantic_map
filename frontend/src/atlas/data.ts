@@ -11,6 +11,8 @@ export type Geography = {points: Coord[]};
 export type Atlas = {index: Index; geography: Record<City, Geography>};
 export type Cell = {z: number; raw: number; pct: number; self: boolean};
 const params = new URLSearchParams(location.search);
+const linked = params.get("query") || "";
+export const archivedBoundary = /^live_[a-f0-9]{32}$/.test(linked) ? linked : null;
 const pod = params.get("gpu");
 const gpuOrigin = pod && /^[a-z0-9]{14}$/.test(pod) ? `https://${pod}-18771.proxy.runpod.net` : null;
 export const boundaryPreview = import.meta.env.DEV && params.get("preview") === "boundary";
@@ -27,7 +29,26 @@ function publicAtlasResource(path: string, init?: RequestInit) {
 }
 export async function atlasResource(path: string, init?: RequestInit) {
   let response: Response;
-  if (gpuOrigin && !boundaryPreview) response = await publicAtlasResource(path, init);
+  if (archivedBoundary && !boundaryPreview && (path === "index" || path.startsWith("query/"))) {
+    const id = archivedBoundary;
+    if (path === "index") {
+      const [indexResponse, metadata] = await Promise.all([
+        apiFetch("/api/region-atlas/query/geocheck_v3_index", init),
+        apiFetch("/api/region-atlas/query/" + id + "_meta", init)
+      ]);
+      if (!indexResponse.ok || !metadata.ok) throw new Error("Archived boundary is unavailable.");
+      const index: Index = await indexResponse.json();
+      const saved = await metadata.json();
+      if (saved.version !== index.version || saved.query?.id !== id || saved.query.category !== "live")
+        throw new Error("Archived boundary does not match this atlas.");
+      return Response.json({...index, queries: [...index.queries, saved.query]});
+    }
+    const key = path.split("?")[0].slice(6);
+    response = key === id ? await apiFetch("/api/region-atlas/query/" + id, init)
+      : gpuOrigin ? await publicAtlasResource(path, init)
+      : await apiFetch("/api/region-atlas/query/geocheck_v3_" + key, init);
+  }
+  else if (gpuOrigin && !boundaryPreview) response = await publicAtlasResource(path, init);
   else if (boundaryPreview || boundaryLive) response = await fetch((boundaryLive ? "/__area-live/" : "/__area-preview/") + path, init);
   else response = await apiFetch("/api/region-atlas/" + path, init);
   if (!response.ok) {

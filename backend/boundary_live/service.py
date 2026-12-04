@@ -1,5 +1,6 @@
 """Loopback-only service for GPU matching of user-drawn WGS84 polygons."""
 import json
+import os
 import re
 import sys
 import time
@@ -145,6 +146,9 @@ def search(b: Boundary):
         pack(WORK/"sessions"/(key+".bin"),query,fields,exc,targets)
         query["elapsed_ms"]=round((time.perf_counter()-start)*1000)
         (WORK/"sessions"/(key+".json")).write_text(json.dumps(query))
+        if os.environ.get("BOUNDARY_R2_ARCHIVE") == "1":
+            from archive_boundary import archive
+            archive(query, WORK/"sessions")
         return query
     finally:lock.release()
 
