@@ -22,7 +22,7 @@ def trimmed(values, weights):
     return (values.masked_fill(weights == 0, 0) * used).sum(1) / 0.8
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["H"])
 def _dots(
     X,
     Q,
@@ -34,7 +34,7 @@ def _dots(
     Wq,
     Row,
     Col,
-    H: tl.constexpr,
+    H,
     D: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
@@ -80,7 +80,7 @@ def _trim(v, w, idx):
     return tl.sum(tl.where(weight > 0, score, 0.0) * take, 0) / 0.8
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["H", "N"])
 def _output(
     Row,
     Col,
@@ -89,8 +89,10 @@ def _output(
     Wt,
     Wins,
     Y,
-    H: tl.constexpr,
-    N: tl.constexpr,
+    # Actual polygon and window sizes vary across queries and batches.
+    # Only the power-of-two reduction widths need compile-time constants.
+    H,
+    N,
     M: tl.constexpr,
     B: tl.constexpr,
 ):

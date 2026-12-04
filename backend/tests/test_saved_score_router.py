@@ -1,4 +1,6 @@
 import unittest
+import tempfile
+from unittest.mock import patch
 from types import SimpleNamespace
 from pathlib import Path
 from dataclasses import dataclass
@@ -32,6 +34,17 @@ class Catalog:
 
 
 class SavedRouterTests(unittest.TestCase):
+    def test_portable_missing_catalog_signals_live_fallback(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            'os.environ', SEMANTIC_MAP_PORTABLE_ROOT='1'
+        ):
+            app = FastAPI()
+            app.include_router(create_saved_score_router(Settings(workspace_root=Path(root))))
+            with TestClient(app) as client:
+                response = client.post('/api/scoring/saved/jobs/batch',
+                                       json={'queries': [{'prompt': 'new street scene'}]})
+            self.assertEqual(response.status_code, 404)
+
     def setUp(self):
         self.created=0
         def factory():

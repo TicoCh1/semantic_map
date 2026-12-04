@@ -28,6 +28,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["https://ticoch1.github.io"],
                    allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
 lock = Lock()
 targets = {}
+stream_cities = os.environ.get("BOUNDARY_STREAM_CITIES") == "1"
 # Distinct visible street functions. These are catalog500 prompt indices and
 # expected prompt substrings; fail startup if the catalog changes underneath us.
 CLASSES = {
@@ -57,7 +58,8 @@ class Boundary(BaseModel):
 def warm():
     for k in C:
         target=Target(k)
-        target.descriptors
+        if not stream_cities:
+            target.descriptors
         if target.mode == "torch":
             target.windows
         else:
@@ -137,7 +139,16 @@ def search(b: Boundary):
         title = DISPLAY[class_id][0] if class_id is not None else "Whole boundary"
         city=targets[b.city]
         A=query_source(city,ids,selected)
-        fields={k:t.score(A) for k,t in targets.items()}
+        fields={}
+        for k,t in targets.items():
+            try:
+                fields[k]=t.score(A)
+            finally:
+                # The search lock protects the cached property. Release one city
+                # before allocating the next when sharing VRAM with text inference.
+                if stream_cities:
+                    t.__dict__.pop("descriptors", None)
+                    torch.cuda.empty_cache()
         exc={k:(contains_xy(poly.buffer(150),*t.centers.T) if k==b.city else np.zeros(len(t.centers),bool)) for k,t in targets.items()}
         key="live_"+uuid.uuid4().hex
         center=city.data.geo(np.array(poly.representative_point().coords)).tolist()[0]
