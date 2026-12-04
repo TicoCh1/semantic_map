@@ -1,0 +1,15 @@
+.published, .published-map, .published-points { position:absolute; inset:0; width:100%; height:100%; }
+.published { background:#101012; color:#fafafa; font:14px/1.45 system-ui,sans-serif; }
+.published-points { pointer-events:none; mix-blend-mode:lighten; }
+.published section { position:absolute; top:14px; left:14px; width:min(360px,calc(100vw - 86px)); box-sizing:border-box; max-height:80%; overflow:auto; scrollbar-color:#727276 #161619; padding:18px; border:1px solid #ffffff26; border-radius:14px; background:#141417f2; box-shadow:0 4px 18px #0005; }
+.published a { color:inherit; }
+.published h1 { font:500 21px/1.2 system-ui; margin:12px 0; }
+.published label,.published small { display:block; margin-top:9px; }
+.published label,.published input { cursor:pointer; }
+.published input { margin:0 7px 0 0; }
+.published small { color:#babac1; }
+.published img { width:100%; max-height:19vh; object-fit:contain; }
+.published-scale { font-size:12px; }
+.published-scale span:first-child { display:block; height:8px; margin:10px 0 4px; }
+.published-scale span:last-child { float:right; }
+@media(max-width:600px){.published section{top:auto;bottom:36px;max-height:40%;width:calc(100vw - 28px);padding:12px}.published h1{font-size:17px}}

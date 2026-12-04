@@ -5,6 +5,7 @@ import "./styles/app.css";
 import "@form-glass/react/styles.css";
 import "./styles/minimal.css";
 import "./styles/glass.css";
+import { PublishedMap, preset } from "./PublishedMap";
 import { App } from "./App";
 import { DemoErrorBoundary } from "./components/DemoErrorBoundary";
 import { startDemoFrontendMonitor } from "./state/demoMonitor";
@@ -16,7 +17,8 @@ startDemoFrontendMonitor();
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <DemoErrorBoundary>
-      <App />
+      {preset ? <PublishedMap /> : <App />}
     </DemoErrorBoundary>
   </React.StrictMode>
 );
+
