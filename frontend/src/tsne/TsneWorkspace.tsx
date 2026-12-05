@@ -1,3 +1,4 @@
+import { fitPlate, linkedKm } from "../replay/routes";
 import { useCallback, useRef, useState } from "react";
 import { DopplerRange, GlassButton } from "@form-glass/react";
 import type { Map as LibreMap, LngLatBoundsLike } from "maplibre-gl";
@@ -41,11 +42,11 @@ export function TsneWorkspace({ initialDark, initialBasemap, onWorkspaceChange }
 }) {
   const [cityId, setCityId] = useState<CityId>("london");
   const manifest = manifests[cityId];
-  const [dark, setDark] = useState(initialDark);
-  const [basemap, setBasemap] = useState(initialBasemap);
+  const [dark, setDark] = useState(linkedKm ? true : initialDark);
+  const [basemap, setBasemap] = useState<BasemapId>(linkedKm ? "openfreemap_dark" : initialBasemap);
   const [intro, setIntro] = useState(false);
-  const scale = useRef<Scale>(32);
-  const [selected, setSelected] = useState<Scale>(32);
+  const scale = useRef<Scale>(linkedKm ?? 32);
+  const [selected, setSelected] = useState<Scale>(linkedKm ?? 32);
   const [status, setStatus] = useState("Loading London…");
   const [error, setError] = useState("");
   const refresh = useRef<() => void>();
@@ -54,7 +55,8 @@ export function TsneWorkspace({ initialDark, initialBasemap, onWorkspaceChange }
     const cloud = new TsnePointCloud();
     const pending = new Map<number,Promise<void>>();
     setStatus(`Loading ${manifest.city}…`);
-    map.fitBounds(manifest.bounds as LngLatBoundsLike, {padding: {top:85,left:20,right:20,bottom:35}, duration:0});
+    if (linkedKm && cityId === "london") fitPlate(map, [-0.105,51.508], 4800, 1.6, map.getContainer().clientWidth < 660 ? 20 : 64);
+    else map.fitBounds(manifest.bounds as LngLatBoundsLike, {padding: {top:85,left:20,right:20,bottom:35}, duration:0});
     function load(km: number) {
       if (cloud.records.has(km)) return;
       if (pending.has(km)) return pending.get(km);

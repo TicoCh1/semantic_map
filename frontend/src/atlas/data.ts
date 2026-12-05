@@ -78,7 +78,10 @@ export async function loadQuery(id: string, index: Index, signal: AbortSignal) {
   if (!query) throw new Error("Unknown reference region");
   const version = boundaryLive ? "?version=" + encodeURIComponent(index.version) : "";
   const buffer = await (await atlasResource("query/" + encodeURIComponent(id) + version, {signal})).arrayBuffer();
-  if (buffer.byteLength !== cities.reduce((n, c) => n + index.cities[c] * 6, 0)) throw new Error("Incomplete score data for " + id);
+  return decodeQuery(buffer, index, query);
+}
+export function decodeQuery(buffer: ArrayBuffer, index: Index, query: Query) {
+  if (buffer.byteLength !== cities.reduce((n, c) => n + index.cities[c] * 6, 0)) throw new Error("Incomplete score data for " + query.id);
   const scores = {} as Record<City, Cell[]>;
   const view = new DataView(buffer);
   let offset = 0;

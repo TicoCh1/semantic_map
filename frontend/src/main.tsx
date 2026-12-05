@@ -11,14 +11,15 @@ import { DemoErrorBoundary } from "./components/DemoErrorBoundary";
 import { startDemoFrontendMonitor } from "./state/demoMonitor";
 import { startMobileDiagnostics } from "./state/mobileDiagnostics";
 
+import { replay } from "./replay/routes";
+const ReplayMap = React.lazy(() => import("./replay/ReplayMap"));
 startMobileDiagnostics();
 startDemoFrontendMonitor();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <DemoErrorBoundary>
-      {preset ? <PublishedMap /> : <App />}
+      {preset ? <PublishedMap /> : replay ? <React.Suspense fallback={<div>Loading map…</div>}><ReplayMap /></React.Suspense> : <App />}
     </DemoErrorBoundary>
   </React.StrictMode>
 );
-
